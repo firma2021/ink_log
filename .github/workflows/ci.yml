@@ -44,8 +44,9 @@ jobs:
           path: build/ci/logs
 
   ubuntu-clang-libcxx:
-    # 先独立探测工具链/标准库能力：只有明确能力不足(code 20/21/22/23/24)才跳过构建并记录
-    # notice；能力满足后构建/测试/安装/消费者失败直接使本 job 失败（不使用整个 job
+    # 先独立探测工具链/标准库能力：只有明确能力不足(code 20/21/22/23/24)才跳过构建，
+    # 并用 ::warning + GITHUB_STEP_SUMMARY 标记 NOT VERIFIED（不代表 libc++ 验证通过）；
+    # 能力满足后构建/测试/安装/消费者失败直接使本 job 失败（不使用整个 job
     # continue-on-error 掩盖问题）。
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -78,7 +79,15 @@ jobs:
             case "$rc" in
               20|21|22|23|24)
                 echo "supported=false" >> "$GITHUB_OUTPUT"
-                echo "::notice title=Clang+libc++ unsupported::capability code=$rc; not a project build failure"
+                echo "::warning title=Clang+libc++ NOT VERIFIED::capability code=$rc; project build/CTest skipped because toolchain/stdlib is unsupported (not a project build failure)"
+                {
+                  echo "### Clang + libc++: NOT VERIFIED (toolchain/stdlib unsupported)"
+                  echo ""
+                  echo "Capability probe exited with code \`$rc\`. The libc++ project build, CTest, install and consumer steps were **skipped**."
+                  echo "This job success does **not** mean Clang+libc++ was verified; it reports a toolchain capability limitation."
+                  echo ""
+                  echo "See artifact \`ink-log-logs-ubuntu-clang-libcxx\` -> \`capability_libcxx.log\`."
+                } >> "$GITHUB_STEP_SUMMARY"
                 ;;
               *) exit "$rc" ;;
             esac

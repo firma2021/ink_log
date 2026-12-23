@@ -68,15 +68,16 @@ C++ 标准要求：**C++23**（`CMAKE_CXX_STANDARD 23`、`CXX_STANDARD_REQUIRED 
 
 | 环境 | 状态 | 说明 |
 | --- | --- | --- |
-| Linux x86_64 + GCC 16.2.1 (libstdc++) + C++23 | **完整实测** | 0.3-4：更新后 `ci_check.sh` 覆盖 Release/Debug 各 45/45 CTest（`ctest --no-tests=error`）、示例 13–22、安装/独立消费者、单头文件只读新鲜度检查、固定 Catch2 v3.8.1（隔离系统 Catch2 后 tests ON/OFF 均验证）；另 ASan+UBSan/TSan 各 45/45、39 enabled/disabled + 40/42/43 + 回滚目标 50 轮、17 100 轮、`flush_interval=0` 测试；见 `docs/STEP15-0.3-4-RESULT.md` |
-| Linux x86_64 + Clang 23.1.7 + libstdc++ + C++23 | **完整实测** | 0.3-4：更新后 `ci_check.sh` 覆盖 Release/Debug 各 45/45 CTest、示例 13–22、安装/消费者、单头文件、固定 Catch2、平台/回滚探针；ASan+UBSan/TSan 各 45/45（测试分配器替换在 sanitizer 下按既有策略 SKIP）；见 `docs/STEP15-0.3-4-RESULT.md` |
-| Linux x86_64 + Clang 23.1.7 + libc++ | **未实测/本机能力不足** | 本机无 libc++ C++23 头文件（能力探针 code=21 `missing-stdlib-format/array`）；CI 配置为能力满足才正式构建测试（失败可见），能力不足则明确 notice 跳过，不伪造通过 |
-| Windows / MSVC | **未实测** | 仅静态审计 `_fwrite_nolock`/`_fflush_nolock`/`_fileno`/`_commit`、`NOMINMAX`/`WIN32_LEAN_AND_MEAN`、`SetThreadDescription` 动态解析、线程 ID、`CreateFileMappingW`/`VirtualAlloc`/`CloseHandle`/64 位容量拆分/失败清理、`_isatty`；CI 配置 MSVC + 固定 Catch2，尚未获得真实 runner 结果 |
-| macOS / AppleClang + libc++ | **未实测** | 静态审计非 Linux POSIX `mmap`/`munmap`、`fsync`/`fileno`/`isatty`、`pthread_setname_np` API 差异（当前仅 Linux 调用，macOS 仅 TLS 线程名）、POSIX `process_id()`、chrono tzdb/format 能力；CI 配置 AppleClang，尚未实际运行 |
+| Linux x86_64 + GCC 16.2.1 (libstdc++) + C++23（本机） | **完整实测** | 0.3-4：更新后 `ci_check.sh` 覆盖 Release/Debug 各 45/45 CTest（`ctest --no-tests=error`）、示例 13–22、安装/独立消费者、单头文件只读新鲜度检查、固定 Catch2 v3.8.1（隔离系统 Catch2 后 tests ON/OFF 均验证）；另 ASan+UBSan/TSan 各 45/45、39 enabled/disabled + 40/42/43 + 回滚目标 50 轮、17 100 轮、`flush_interval=0` 测试；修复 MSVC `/Zc:preprocessor` 配置后重新配置/构建/CTest 仍 Release/Debug/ASan+UBSan/TSan 各 45/45；见 `docs/STEP15-0.3-4-RESULT.md` |
+| Linux x86_64 + Clang 23.1.7 + libstdc++ + C++23（本机） | **完整实测** | 0.3-4：更新后 `ci_check.sh` 覆盖 Release/Debug 各 45/45 CTest、示例 13–22、安装/消费者、单头文件、固定 Catch2、平台/回滚探针；ASan+UBSan/TSan 各 45/45（测试分配器替换在 sanitizer 下按既有策略 SKIP）；MSVC 配置修复后重新配置/构建/CTest 仍四套各 45/45；见 `docs/STEP15-0.3-4-RESULT.md` |
+| GitHub Actions Ubuntu GCC 15.2.0（libstdc++）/ Ubuntu Clang 21.1.8（libstdc++）/ Ubuntu GCC sanitizers | **真实 runner 首轮通过** | `ubuntu-gcc` Release/Debug 各 45/45 CTest、示例 13–22、单头文件、安装/消费者、平台探针通过；`ubuntu-clang` 同上通过；`ubuntu-gcc-sanitizers` ASan+UBSan 45/45、TSan 45/45；用户提供结果（无 run URL/revision）；见 `docs/STEP15-0.3-4-RESULT.md` §2.3.2 |
+| Linux x86_64 + Clang + libc++ | **未验证/工具链能力不足（不计通过）** | 本机 Clang 23.1.7 缺 libc++ C++23 头/库（能力探针 code=21 `missing-stdlib-or-compiler-support`）；真实 Ubuntu runner Clang 21.1.8 + libc++ 返回 code=22 `missing-chrono-tzdb-api-current_zone`，正式构建/测试/安装被跳过；workflow 已输出 `::warning` + `GITHUB_STEP_SUMMARY`“NOT VERIFIED”，不得写成 libc++ 通过 |
+| Windows / MSVC | **真实 runner 首轮失败；已修复配置，待重跑** | GitHub `windows-msvc`（MSVC 19.52.37032）：configure 与 Catch2 v3.8.1 准备正常；Release 构建到 `examples/1_quick_start.cpp` 因 MSVC 旧预处理器不支持 `__VA_OPT__` 失败（`C5109`/`C2146`/`C2672`/`C3861`），未进入 CTest/Debug/安装/探针。已在 `ink_log::ink_log` 增加 `$<$<CXX_COMPILER_ID:MSVC>:/Zc:preprocessor>` INTERFACE 选项（测试/示例/安装消费者自动继承；手写 `cl` 编译需自行加）；本地安装导出/消费者/回归另验证，Windows runner 尚未重跑，所有 Windows 运行时/映射/控制台/线程名仍待实测 |
+| macOS / AppleClang + libc++ | **未实测（runner 取消，无任何步骤执行）** | GitHub `macos-appleclang` 首轮等待 hosted runner 约 15 分钟后因容量限制 cancelled，零步骤/无产物；静态审计非 Linux POSIX `mmap`/`munmap`、`fsync`/`fileno`/`isatty`、`pthread_setname_np` API 差异（当前仅 Linux 调用，macOS 仅 TLS 线程名）、POSIX `process_id()`、chrono tzdb/format 能力；需重跑 |
 | ARM/其他架构 | **未实测** | 无交叉编译器/实机；无平台特定 SIMD 依赖假设未验证 |
 
-构建/测试依赖边界（0.3-4）：Catch2 v3.8.1 仅在 `INK_LOG_BUILD_TEST=ON` 时通过 `INK_LOG_FETCH_CATCH2=ON`/`INK_LOG_CATCH2_SOURCE_DIR` 或系统 `find_package(Catch2 3 REQUIRED)` 使用；默认库用户、仅安装、独立 `find_package(ink_log 0.2 CONFIG REQUIRED)` 消费者不查找/下载 Catch2，安装导出不引用 Catch2。`log.hpp` 由 `scripts/check_single_header.py` 在配置前只读生成两次并逐字节比较仓库文件（固定 UTF-8/LF；`.gitattributes` 固定换行策略），过期头文件直接失败并打印更新命令。
-**事实边界**：当前完整验证只在 Linux x86_64 + GCC 16.2.1；除上述实测/探针外不要宣称平台验证通过。`17_pipeline_test` 使用 `INK_LOG_ASYNC_TEST_HOOKS` 下的 `on_backend_thread_start` 钩子（物化前 0、首次使用后 1），删除 `/proc/self/task` 统计；TSan 全量套件（含 17）必须全部通过，不再排除该测试。
+构建/测试依赖边界（0.3-4）：Catch2 v3.8.1 仅在 `INK_LOG_BUILD_TEST=ON` 时通过 `INK_LOG_FETCH_CATCH2=ON`/`INK_LOG_CATCH2_SOURCE_DIR` 或系统 `find_package(Catch2 3 REQUIRED)` 使用；默认库用户、仅安装、独立 `find_package(ink_log 0.2 CONFIG REQUIRED)` 消费者不查找/下载 Catch2，安装导出不引用 Catch2。`log.hpp` 由 `scripts/check_single_header.py` 在配置前只读生成两次并逐字节比较仓库文件（固定 UTF-8/LF；`.gitattributes` 固定换行策略），过期头文件直接失败并打印更新命令。MSVC 消费者：通过 `ink_log::ink_log` 自动获得 `/Zc:preprocessor`；不通过 CMake 直接调用 `cl` 时需手动提供该选项（`src/macros.hpp` 的 `__VA_OPT__` 日志宏依赖标准预处理器）。
+**事实边界**：当前完整验证在 Linux x86_64（本机 GCC 16.2.1/Clang 23.1.7 + libstdc++；CI G++ 15.2.0/Clang 21.1.8 + libstdc++ 及 G++ sanitizer）；真实 CI 首轮 Windows/MSVC 失败（修复待重跑），macOS 无 runner 结果，Clang+libc++ 能力不足未验证，ARM 未实测；除上述实测/探针外不要宣称平台验证通过。`17_pipeline_test` 使用 `INK_LOG_ASYNC_TEST_HOOKS` 下的 `on_backend_thread_start` 钩子（物化前 0、首次使用后 1），删除 `/proc/self/task` 统计；TSan 全量套件（含 17）必须全部通过，不再排除该测试。
 
 ## 5. 已知行为/成本与未实现项
 
@@ -88,7 +89,7 @@ C++ 标准要求：**C++23**（`CMAKE_CXX_STANDARD 23`、`CXX_STANDARD_REQUIRED 
 - `flush()`（用户态缓冲刷新）与 `sync()`（Sink sync/持久化）语义区分、ManualPump、stop/poll/Block/Drop；
 - `RotatingFileSink::Config::flush_interval == 0` 每次 write 后自动 flush、`>0` 按间隔自动 flush（同步/异步/ManualPump/flush/sync/轮转/异常恢复可见性测试覆盖）；
 - 单头文件安装/导出/消费探测；正式预处理测试钩子符号 0；
-- 0.3-4 可复现构建：只读单头文件新鲜度检查（含过期负向测试）、固定 Catch2 v3.8.1 准备脚本/CMake FetchContent 隔离（tests OFF/ON 均验证）、平台临时目录唯一子路径迁移（test/examples 无硬编码 `/tmp/`）、独立能力探针（区分缺工具链/缺 stdlib format/缺 chrono tzdb/运行时缺 tzdata）、Linux GCC/Clang libstdc++ 完整 CI 本地通过；Windows/macOS/Clang libc++ 仍待真实 runner 实测。
+- 0.3-4 可复现构建：只读单头文件新鲜度检查（含过期负向测试）、固定 Catch2 v3.8.1 准备脚本/CMake FetchContent 隔离（tests OFF/ON 均验证）、平台临时目录唯一子路径迁移（test/examples 无硬编码 `/tmp/`）、独立能力探针（区分缺工具链/缺 stdlib format/缺 chrono tzdb/运行时缺 tzdata）、Linux GCC/Clang libstdc++ 完整 CI 本地及真实 Ubuntu runner 通过；真实 CI Windows/MSVC 首轮失败已加 `/Zc:preprocessor` 修复待重跑、macOS runner 取消未实测、Clang+libc++ 能力不足 code=22 未验证。
 
 ### 已接受成本
 - 公开 API 相对旧 API 的每条约 **+8–20ns** 前端/同步包装开销，稳态零分配；`sync()` 控制路径多约 1–2µs；Runtime 构造约 16–17µs/11 次一次性分配；Logger 句柄约 60ns、0 alloc；

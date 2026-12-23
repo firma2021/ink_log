@@ -38,6 +38,11 @@ add_library(ink_log INTERFACE)
 add_library(ink_log::ink_log ALIAS ink_log)
 
 target_compile_features(ink_log INTERFACE cxx_std_23)
+# MSVC 默认旧预处理器不启用标准 C++20 __VA_OPT__ 宏（日志宏依赖它）。
+# 通过 INTERFACE 选项传递给测试、示例与安装后的消费者，避免逐目标遗漏。
+target_compile_options(ink_log INTERFACE
+    "$<$<CXX_COMPILER_ID:MSVC>:/Zc:preprocessor>"
+)
 target_include_directories(ink_log
     INTERFACE
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
