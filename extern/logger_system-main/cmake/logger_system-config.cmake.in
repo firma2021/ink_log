@@ -1,0 +1,79 @@
+##################################################
+# logger_system Package Configuration
+#
+# This file is used by CMake's find_package() command
+##################################################
+
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+
+# Find required dependencies
+find_dependency(Threads REQUIRED)
+
+# common_system is required for Result<T>, ILogger, and shared interfaces
+set(logger_system_BUILD_WITH_COMMON_SYSTEM @BUILD_WITH_COMMON_SYSTEM@)
+if(logger_system_BUILD_WITH_COMMON_SYSTEM)
+    find_dependency(common_system REQUIRED)
+endif()
+
+# thread_system is optional (Issue #222: standalone std::jthread implementation)
+# When built with thread_system support, consumers MUST have it available
+# so that INTERFACE_LINK_LIBRARIES references resolve correctly.
+set(logger_system_USE_THREAD_SYSTEM @LOGGER_USE_THREAD_SYSTEM@)
+if(logger_system_USE_THREAD_SYSTEM)
+    find_dependency(thread_system CONFIG REQUIRED)
+endif()
+
+# Include the exported targets — must come after all find_dependency() calls
+# so that IMPORTED target references (e.g., thread_system::ThreadSystem) resolve.
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/logger_system-targets.cmake")
+    include("${CMAKE_CURRENT_LIST_DIR}/logger_system-targets.cmake")
+endif()
+
+# Set variables for compatibility
+set(logger_system_FOUND TRUE)
+set(logger_system_LIBRARIES logger_system::logger)
+
+# Provide the features that were enabled during build
+set(logger_system_USE_DI @LOGGER_USE_DI@)
+set(logger_system_USE_MONITORING @LOGGER_USE_MONITORING@)
+set(logger_system_USE_EXTERNAL_DI @LOGGER_USE_EXTERNAL_DI@)
+set(logger_system_FORCE_LIGHTWEIGHT @LOGGER_FORCE_LIGHTWEIGHT@)
+set(logger_system_ENABLE_CRASH_HANDLER @LOGGER_ENABLE_CRASH_HANDLER@)
+set(logger_system_ENABLE_STRUCTURED_LOGGING @LOGGER_ENABLE_STRUCTURED_LOGGING@)
+set(logger_system_USE_LOCK_FREE_QUEUE @LOGGER_USE_LOCK_FREE_QUEUE@)
+set(logger_system_ENABLE_NETWORK_WRITER @LOGGER_ENABLE_NETWORK_WRITER@)
+set(logger_system_ENABLE_FILE_ROTATION @LOGGER_ENABLE_FILE_ROTATION@)
+set(logger_system_ENABLE_ASYNC @LOGGER_ENABLE_ASYNC@)
+set(logger_system_USE_COMPRESSION @LOGGER_USE_COMPRESSION@)
+set(logger_system_USE_ENCRYPTION @LOGGER_USE_ENCRYPTION@)
+
+# Performance settings
+set(logger_system_DEFAULT_BUFFER_SIZE @LOGGER_DEFAULT_BUFFER_SIZE@)
+set(logger_system_DEFAULT_BATCH_SIZE @LOGGER_DEFAULT_BATCH_SIZE@)
+set(logger_system_DEFAULT_QUEUE_SIZE @LOGGER_DEFAULT_QUEUE_SIZE@)
+set(logger_system_MAX_WRITERS @LOGGER_MAX_WRITERS@)
+
+# Version information
+set(logger_system_VERSION @PROJECT_VERSION@)
+set(logger_system_VERSION_MAJOR @PROJECT_VERSION_MAJOR@)
+set(logger_system_VERSION_MINOR @PROJECT_VERSION_MINOR@)
+set(logger_system_VERSION_PATCH @PROJECT_VERSION_PATCH@)
+
+# Check if all required components are available
+check_required_components(logger_system)
+
+# Print configuration summary if requested
+function(logger_system_print_configuration)
+    message(STATUS "logger_system ${logger_system_VERSION} Configuration:")
+    message(STATUS "  Features:")
+    message(STATUS "    DI Support: ${logger_system_USE_DI}")
+    message(STATUS "    Monitoring: ${logger_system_USE_MONITORING}")
+    message(STATUS "    Async: ${logger_system_ENABLE_ASYNC}")
+    message(STATUS "    Lock-free Queue: ${logger_system_USE_LOCK_FREE_QUEUE}")
+    message(STATUS "    Thread System: ${logger_system_USE_THREAD_SYSTEM}")
+    message(STATUS "  Performance:")
+    message(STATUS "    Buffer Size: ${logger_system_DEFAULT_BUFFER_SIZE}")
+    message(STATUS "    Batch Size: ${logger_system_DEFAULT_BATCH_SIZE}")
+endfunction()

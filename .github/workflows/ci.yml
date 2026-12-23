@@ -1,0 +1,190 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  ubuntu-gcc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      PYTHON: python
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - name: Release/Debug CTest, examples, single-header, install consumer, platform probe
+        run: CXX=g++ CC=gcc bash scripts/ci_check.sh
+      - name: Upload logs (if always)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ink-log-logs-ubuntu-gcc
+          path: build/ci/logs
+
+  ubuntu-clang:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      PYTHON: python
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - name: Release/Debug CTest, examples, single-header, install consumer, platform probe
+        run: CXX=clang++ CC=clang bash scripts/ci_check.sh
+      - name: Upload logs (if always)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ink-log-logs-ubuntu-clang
+          path: build/ci/logs
+
+  ubuntu-clang-libcxx:
+    # 先独立探测工具链/标准库能力：只有明确能力不足(code 20/21/22/23/24)才跳过构建并记录
+    # notice；能力满足后构建/测试/安装/消费者失败直接使本 job 失败（不使用整个 job
+    # continue-on-error 掩盖问题）。
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      PYTHON: python
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - name: Install libc++
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libc++-dev libc++abi-dev ninja-build
+      - name: Probe Clang + libc++ capability before project configure
+        id: capability
+        shell: bash
+        run: |
+          set +e
+          CXX=clang++ CC=clang INK_LOG_CAPABILITY_CXX_FLAGS="-stdlib=libc++" \
+            INK_LOG_CAPABILITY_BUILD_ROOT="${RUNNER_TEMP}/ink-log-cap-libcxx" \
+            bash scripts/capability_probe.sh > "${RUNNER_TEMP}/capability_libcxx.log" 2>&1
+          rc=$?
+          set -e
+          cat "${RUNNER_TEMP}/capability_libcxx.log"
+          if [ "$rc" -eq 0 ]; then
+            echo "supported=true" >> "$GITHUB_OUTPUT"
+          else
+            case "$rc" in
+              20|21|22|23|24)
+                echo "supported=false" >> "$GITHUB_OUTPUT"
+                echo "::notice title=Clang+libc++ unsupported::capability code=$rc; not a project build failure"
+                ;;
+              *) exit "$rc" ;;
+            esac
+          fi
+      - name: Build/test/install with Clang + libc++ (only when capability supported)
+        if: steps.capability.outputs.supported == 'true'
+        run: CXX=clang++ CC=clang INK_LOG_CI_CXX_FLAGS="-stdlib=libc++" bash scripts/ci_check.sh
+      - name: Upload logs (if always)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ink-log-logs-ubuntu-clang-libcxx
+          path: |
+            build/ci/logs
+            ${{ runner.temp }}/capability_libcxx.log
+
+  macos-appleclang:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      PYTHON: python
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - name: Release/Debug CTest, examples, single-header, install consumer, platform probe
+        run: CXX=clang++ CC=clang bash scripts/ci_check.sh
+      - name: Upload logs (if always)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ink-log-logs-macos-appleclang
+          path: build/ci/logs
+
+  windows-msvc:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      PYTHON: python
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Release/Debug CTest, examples, single-header, install consumer, platform probe
+        shell: bash
+        run: CXX=cl CC=cl bash scripts/ci_check.sh
+      - name: Upload logs (if always)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ink-log-logs-windows-msvc
+          path: build/ci/logs
+
+  ubuntu-gcc-sanitizers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      PYTHON: python
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - name: Single-header, capability and pinned Catch2 preparation
+        shell: bash
+        run: |
+          mkdir -p build/logs
+          python scripts/check_single_header.py --expected-out build/log_expected.hpp \
+            | tee build/logs/single_header_check.log
+          bash scripts/capability_probe.sh > build/logs/capability_probe.log 2>&1
+          cat build/logs/capability_probe.log
+          bash scripts/prepare_catch2.sh "${RUNNER_TEMP}/ink_log-catch2" \
+            | tee build/logs/prepare_catch2.log
+      - name: ASan+UBSan
+        shell: bash
+        run: |
+          set -o pipefail
+          cmake -S . -B build/asan -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DINK_LOG_BUILD_TEST=ON -DINK_LOG_BUILD_EXAMPLES=OFF -DINK_LOG_BUILD_BENCH=OFF \
+            -DCMAKE_DISABLE_FIND_PACKAGE_Catch2=TRUE -DINK_LOG_FETCH_CATCH2=ON \
+            -DINK_LOG_CATCH2_SOURCE_DIR="${RUNNER_TEMP}/ink_log-catch2" \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all -g" \
+            | tee build/logs/configure_asan.log
+          cmake --build build/asan --parallel 2 2>&1 | tee build/logs/build_asan.log
+          ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
+            ctest --test-dir build/asan --output-on-failure --no-tests=error \
+            | tee build/logs/ctest_asan.log
+      - name: TSan
+        shell: bash
+        run: |
+          set -o pipefail
+          cmake -S . -B build/tsan -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DINK_LOG_BUILD_TEST=ON -DINK_LOG_BUILD_EXAMPLES=OFF -DINK_LOG_BUILD_BENCH=OFF \
+            -DCMAKE_DISABLE_FIND_PACKAGE_Catch2=TRUE -DINK_LOG_FETCH_CATCH2=ON \
+            -DINK_LOG_CATCH2_SOURCE_DIR="${RUNNER_TEMP}/ink_log-catch2" \
+            -DCMAKE_CXX_FLAGS="-fsanitize=thread -g" \
+            | tee build/logs/configure_tsan.log
+          cmake --build build/tsan --parallel 2 2>&1 | tee build/logs/build_tsan.log
+          TSAN_OPTIONS=halt_on_error=1 ctest --test-dir build/tsan --output-on-failure \
+            --no-tests=error | tee build/logs/ctest_tsan.log
+      - name: Upload logs (if always)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ink-log-logs-ubuntu-sanitizers
+          path: build/logs

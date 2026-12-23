@@ -1,0 +1,176 @@
+// BSD 3-Clause License
+// Copyright (c) 2025, 🍀☀🌕🌥 🌊
+// See the LICENSE file in the project root for full license information.
+
+/**
+ * @file batch_writer.h
+ * @brief Batch writer that accumulates log entries and writes them in batches.
+ *
+ * @see log_writer_interface.h
+ */
+
+#pragma once
+
+#include "queued_writer_base.h"
+
+#include <kcenon/logger/logger_export.h>
+
+#include <vector>
+#include <chrono>
+
+namespace kcenon::logger {
+
+/**
+ * @brief Batch writer that accumulates log entries and writes them in batches
+ *
+ * This writer wraps another writer and accumulates log entries up to a
+ * configurable batch size or timeout, then writes them all at once.
+ * This reduces the number of I/O operations and improves performance.
+ * It extends queued_writer_base to share common queue management logic
+ * with async_writer.
+ *
+ * Features:
+ * - Configurable batch size
+ * - Automatic flush on timeout
+ * - Thread-safe batch accumulation
+ * - Preserves original timestamps
+ *
+ * Category: Asynchronous (batched I/O), Decorator (wraps another writer)
+ *
+ * @since 1.4.0 Added async_writer_tag and decorator_writer_tag for classification
+ * @since 4.0.0 Refactored to use queued_writer_base
+ */
+class LOGGER_SYSTEM_API batch_writer : public queued_writer_base<std::vector<log_entry>> {
+    using base_type = queued_writer_base<std::vector<log_entry>>;
+
+public:
+    /**
+     * @brief Configuration for batch writer
+     */
+    struct config {
+        size_t max_batch_size;  // Maximum entries before auto-flush
+        std::chrono::milliseconds flush_interval;  // Auto-flush interval
+        bool preserve_order;  // Maintain strict ordering
+        
+        config()
+            : max_batch_size(100)
+            , flush_interval(1000)
+            , preserve_order(true) {}
+    };
+    
+    /**
+     * @brief Construct a batch writer
+     * @param underlying_writer The actual writer to batch writes for
+     * @param cfg Batch configuration
+     */
+    explicit batch_writer(log_writer_ptr underlying_writer,
+                          const config& cfg = config{});
+    
+    /**
+     * @brief Destructor - ensures all pending entries are flushed
+     */
+    ~batch_writer() override;
+    
+    /**
+     * @brief Write a log entry to the batch
+     * @param entry The log entry to write
+     * @return common::VoidResult indicating success or error
+     * @since 3.5.0 Changed to use log_entry directly
+     */
+    common::VoidResult write(const log_entry& entry) override;
+
+    /**
+     * @brief Flush the batch to the underlying writer
+     * @return common::VoidResult indicating success or error
+     */
+    common::VoidResult flush() override;
+    
+    /**
+     * @brief Get writer name
+     * @return Name of the batch writer
+     */
+    std::string get_name() const override;
+    
+    /**
+     * @brief Check if writer is healthy
+     * @return true if both batch writer and underlying writer are healthy
+     */
+    bool is_healthy() const override;
+    
+    /**
+     * @brief Get current batch size
+     * @return Number of entries currently in the batch
+     */
+    size_t get_current_batch_size() const;
+    
+    /**
+     * @brief Get batch statistics
+     */
+    struct batch_stats {
+        std::atomic<uint64_t> total_batches{0};
+        std::atomic<uint64_t> total_entries{0};
+        std::atomic<uint64_t> dropped_entries{0};
+        std::atomic<uint64_t> flush_on_size{0};
+        std::atomic<uint64_t> flush_on_timeout{0};
+        std::atomic<uint64_t> manual_flushes{0};
+        
+        double average_batch_size() const {
+            return total_batches > 0 ? 
+                   static_cast<double>(total_entries) / total_batches : 0.0;
+        }
+    };
+    
+    /**
+     * @brief Get batch statistics
+     * @return Current batch statistics
+     */
+    const batch_stats& get_stats() const { return stats_; }
+    
+    /**
+     * @brief Reset batch statistics
+     */
+    void reset_stats();
+    
+private:
+
+    /**
+     * @brief Flush batch without locking (caller must hold lock)
+     * @return common::VoidResult indicating success or error
+     */
+    common::VoidResult flush_batch_unsafe();
+
+    /**
+     * @brief Check if batch should be flushed based on size
+     * @return true if batch is full
+     */
+    bool should_flush_by_size() const;
+
+    /**
+     * @brief Check if batch should be flushed based on time
+     * @return true if timeout has elapsed
+     */
+    bool should_flush_by_time() const;
+
+    // Configuration
+    config config_;
+
+    // Timing
+    std::chrono::steady_clock::time_point last_flush_time_;
+
+    // Statistics
+    mutable batch_stats stats_;
+};
+
+/**
+ * @brief Factory function to create a batch writer
+ * @param writer The underlying writer to wrap
+ * @param batch_size Maximum batch size
+ * @param flush_interval Auto-flush interval in milliseconds
+ * @return Unique pointer to the batch writer
+ */
+std::unique_ptr<batch_writer> make_batch_writer(
+    log_writer_ptr writer,
+    size_t batch_size = 100,
+    std::chrono::milliseconds flush_interval = std::chrono::milliseconds{1000});
+
+} // namespace kcenon::logger

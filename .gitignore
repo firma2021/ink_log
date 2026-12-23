@@ -1,0 +1,20 @@
+# Local build trees and test/CI logs (can be many GB)
+/build/
+/log-main/
+/logs/
+*.log
+
+# Agent / editor scratch state
+.kilo/
+.scratch/
+.backup/
+.cache/
+*.swp
+
+# Python caches
+__pycache__/
+*.pyc
+
+# OS files
+.DS_Store
+Thumbs.db

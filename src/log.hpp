@@ -1,0 +1,35 @@
+#pragma once
+
+// ink_log modular source tree. Regenerate the single-header
+// log.hpp with:  python3 amalgamate.py src/log.hpp -o log.hpp
+//
+
+#include "common.hpp"
+#include "source_location.hpp"
+#include "time.hpp"
+#include "record_metadata.hpp"
+#include "format.hpp"
+#include "raw_pattern.hpp"
+#include "multiline.hpp"
+#include "echo.hpp"
+#include "sink_list.hpp"
+#include "stream_io.hpp"
+#include "console_sink.hpp"
+#include "file_sink.hpp"
+#include "rotating_file_sink.hpp"
+#include "json_sink.hpp"
+#include "sink_requirements.hpp"
+#include "dispatch_plan.hpp"
+#include "memory.hpp"
+#include "signal.hpp"
+#include "serialize.hpp"
+#include "async_core.hpp"
+#include "trampoline.hpp"
+#include "logger_base.hpp"
+#include "sync_logger.hpp"
+#include "async_format.hpp"
+#include "async_logger.hpp"
+#include "pipe.hpp"
+#include "shared_backend.hpp"
+#include "macros.hpp"
+#include "public_api.hpp"

@@ -1,0 +1,305 @@
+// BSD 3-Clause License
+// Copyright (c) 2025, 🍀☀🌕🌥 🌊
+// See the LICENSE file in the project root for full license information.
+
+#include <gtest/gtest.h>
+#include <logger/core/log_collector.h>
+#include <logger/writers/base_writer.h>
+#include <kcenon/common/interfaces/logger_interface.h>
+
+#include <atomic>
+#include <chrono>
+#include <memory>
+#include <thread>
+#include <vector>
+
+using namespace logger_module;
+namespace ci = kcenon::common::interfaces;
+using log_level = ci::log_level;
+
+// Mock writer for testing log collector
+class MockCollectorWriter : public base_writer {
+public:
+    // Note: base_writer::write uses kcenon::common::interfaces::log_level for backward compatibility
+    common::VoidResult write(kcenon::common::interfaces::log_level level, const std::string& message,
+                      const std::string& /* file */, int /* line */,
+                      const std::string& /* function */,
+                      const std::chrono::system_clock::time_point& /* timestamp */) override {
+        write_count_++;
+        last_message_ = message;
+        last_level_ = static_cast<log_level>(static_cast<int>(level));
+        messages_.push_back(message);
+        return common::ok();
+    }
+
+    common::VoidResult flush() override {
+        flush_count_++;
+        return common::ok();
+    }
+
+    std::string get_name() const override {
+        return "mock_collector";
+    }
+
+    std::atomic<int> write_count_{0};
+    std::atomic<int> flush_count_{0};
+    std::string last_message_;
+    log_level last_level_ = log_level::trace;
+    std::vector<std::string> messages_;
+    mutable std::mutex messages_mutex_;
+};
+
+class LogCollectorTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        collector_ = std::make_unique<log_collector>(1024);  // Small buffer for testing
+        mock_writer_ = std::make_shared<MockCollectorWriter>();
+        timestamp_ = std::chrono::system_clock::now();
+    }
+
+    void TearDown() override {
+        if (collector_) {
+            collector_->stop();
+        }
+    }
+
+    std::unique_ptr<log_collector> collector_;
+    std::shared_ptr<MockCollectorWriter> mock_writer_;
+    std::chrono::system_clock::time_point timestamp_;
+};
+
+// Test basic log collector construction
+TEST_F(LogCollectorTest, ConstructorTest) {
+    EXPECT_NE(collector_, nullptr);
+
+    // Test with different buffer sizes
+    auto small_collector = std::make_unique<log_collector>(128);
+    EXPECT_NE(small_collector, nullptr);
+
+    auto large_collector = std::make_unique<log_collector>(65536);
+    EXPECT_NE(large_collector, nullptr);
+}
+
+// Test writer management
+TEST_F(LogCollectorTest, WriterManagement) {
+    collector_->add_writer(mock_writer_.get());
+
+    // Clear writers
+    collector_->clear_writers();
+
+    // Should not crash
+    EXPECT_NO_THROW(collector_->clear_writers());
+}
+
+// Test basic enqueue and processing
+TEST_F(LogCollectorTest, BasicEnqueueAndProcessing) {
+    collector_->add_writer(mock_writer_.get());
+    collector_->start();
+
+    // Enqueue a message
+    collector_->enqueue(log_level::info, "Test message", "", 0, "", timestamp_);
+
+    // Wait for processing with deterministic check
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (mock_writer_->write_count_.load() < 1 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    collector_->flush();
+
+    // Check that message was processed
+    EXPECT_GT(mock_writer_->write_count_.load(), 0);
+    EXPECT_EQ(mock_writer_->last_message_, "Test message");
+
+    collector_->stop();
+}
+
+// Test multiple messages
+TEST_F(LogCollectorTest, MultipleMessages) {
+    collector_->add_writer(mock_writer_.get());
+    collector_->start();
+
+    const int num_messages = 10;
+
+    for (int i = 0; i < num_messages; ++i) {
+        collector_->enqueue(log_level::info, "Message " + std::to_string(i), "", 0,
+                            "", timestamp_);
+    }
+
+    // Wait for processing with deterministic check
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (mock_writer_->write_count_.load() < num_messages &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    collector_->flush();
+
+    // All messages should be processed
+    EXPECT_EQ(mock_writer_->write_count_.load(), num_messages);
+
+    collector_->stop();
+}
+
+// Test multithreaded enqueuing
+TEST_F(LogCollectorTest, MultithreadedEnqueuing) {
+    collector_->add_writer(mock_writer_.get());
+    collector_->start();
+
+    std::vector<std::thread> threads;
+    const int num_threads = 4;
+    const int messages_per_thread = 25;
+
+    for (int t = 0; t < num_threads; ++t) {
+        threads.emplace_back([this, t]() {
+            for (int i = 0; i < messages_per_thread; ++i) {
+                collector_->enqueue(log_level::info,
+                                    "Thread " + std::to_string(t) + " Message " + std::to_string(i),
+                                    "", 0, "", timestamp_);
+            }
+        });
+    }
+
+    for (auto& thread : threads) {
+        thread.join();
+    }
+
+    // Wait for processing with deterministic check
+    const int expected_count = num_threads * messages_per_thread;
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (mock_writer_->write_count_.load() < expected_count &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    collector_->flush();
+
+    // All messages should be processed
+    EXPECT_EQ(mock_writer_->write_count_.load(), num_threads * messages_per_thread);
+
+    collector_->stop();
+}
+
+// Test different log levels
+TEST_F(LogCollectorTest, DifferentLogLevels) {
+    collector_->add_writer(mock_writer_.get());
+    collector_->start();
+
+    // Test all log levels
+    collector_->enqueue(log_level::trace, "Trace", "", 0, "", timestamp_);
+    collector_->enqueue(log_level::debug, "Debug", "", 0, "", timestamp_);
+    collector_->enqueue(log_level::info, "Info", "", 0, "", timestamp_);
+    collector_->enqueue(log_level::warning, "Warning", "", 0, "", timestamp_);
+    collector_->enqueue(log_level::error, "Error", "", 0, "", timestamp_);
+    collector_->enqueue(log_level::critical, "Critical", "", 0, "", timestamp_);
+
+    // Wait for processing
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (mock_writer_->write_count_.load() < 6 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    collector_->flush();
+    collector_->stop();
+
+    EXPECT_EQ(mock_writer_->write_count_.load(), 6);
+}
+
+// Test with source location
+TEST_F(LogCollectorTest, WithSourceLocation) {
+    collector_->add_writer(mock_writer_.get());
+    collector_->start();
+
+    collector_->enqueue(log_level::error, "Error with location", __FILE__, __LINE__,
+                        __func__, timestamp_);
+
+    // Wait for processing
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (mock_writer_->write_count_.load() < 1 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    collector_->flush();
+    collector_->stop();
+
+    EXPECT_EQ(mock_writer_->write_count_.load(), 1);
+    EXPECT_EQ(mock_writer_->last_message_, "Error with location");
+    EXPECT_EQ(mock_writer_->last_level_, log_level::error);
+}
+
+// Test flush functionality
+TEST_F(LogCollectorTest, FlushFunctionality) {
+    collector_->add_writer(mock_writer_.get());
+    collector_->start();
+
+    // Enqueue several messages
+    for (int i = 0; i < 5; ++i) {
+        collector_->enqueue(log_level::info, "Flush test " + std::to_string(i), "",
+                            0, "", timestamp_);
+    }
+
+    collector_->flush();
+
+    // Writer should have been flushed
+    EXPECT_GT(mock_writer_->flush_count_.load(), 0);
+
+    collector_->stop();
+}
+
+// Test stop and start functionality
+TEST_F(LogCollectorTest, StopStartFunctionality) {
+    collector_->add_writer(mock_writer_.get());
+
+    // Start collector
+    collector_->start();
+
+    collector_->enqueue(log_level::info, "Before stop", "", 0, "", timestamp_);
+
+    // Wait for processing
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (mock_writer_->write_count_.load() < 1 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+
+    // Stop collector
+    collector_->stop();
+
+    int count_after_stop = mock_writer_->write_count_.load();
+
+    // Enqueue after stop (should still work but may not be processed immediately)
+    collector_->enqueue(log_level::info, "After stop", "", 0, "", timestamp_);
+
+    // Start again
+    collector_->start();
+
+    collector_->enqueue(log_level::info, "After restart", "", 0, "", timestamp_);
+
+    // Wait for restart processing
+    auto deadline2 = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (mock_writer_->write_count_.load() <= count_after_stop &&
+           std::chrono::steady_clock::now() < deadline2) {
+        std::this_thread::yield();
+    }
+    collector_->flush();
+    collector_->stop();
+
+    EXPECT_GT(mock_writer_->write_count_.load(), count_after_stop);
+}
+
+// Test edge cases
+TEST_F(LogCollectorTest, EdgeCases) {
+    collector_->add_writer(mock_writer_.get());
+    collector_->start();
+
+    // Empty message
+    collector_->enqueue(log_level::info, "", "", 0, "", timestamp_);
+
+    // Very long message
+    std::string long_message(5000, 'L');
+    collector_->enqueue(log_level::info, long_message, "", 0, "", timestamp_);
+
+    // Wait for processing
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (mock_writer_->write_count_.load() < 2 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    collector_->flush();
+    collector_->stop();
+
+    EXPECT_EQ(mock_writer_->write_count_.load(), 2);
+}

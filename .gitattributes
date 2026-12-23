@@ -1,0 +1,5 @@
+# Deterministic bytes for generated single header and shell scripts across Windows/POSIX checkouts.
+* text=auto eol=lf
+log.hpp -text
+*.sh text eol=lf
+*.py text eol=lf

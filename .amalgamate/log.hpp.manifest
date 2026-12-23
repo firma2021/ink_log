@@ -1,0 +1,161 @@
+{
+ "version": 1,
+ "root": "/home/firma/Documents/my_cpp_projects/ink_log/src/log.hpp",
+ "include_dirs": [
+  "/home/firma/Documents/my_cpp_projects/ink_log/src",
+  "/home/firma/Documents/my_cpp_projects/ink_log"
+ ],
+ "output_mtime_ns": 1798004373689279101,
+ "files": [
+  {
+   "path": "/home/firma/Documents/my_cpp_projects/ink_log/src/log.hpp",
+   "mtime_ns": 1797913200589248754,
+   "size": 893
+  },
+  {
+   "path": "/home/firma/Documents/my_cpp_projects/ink_log/src/common.hpp",
+   "mtime_ns": 1797701088863097405,
+   "size": 3204
+  },
+  {
+   "path": "/home/firma/Documents/my_cpp_projects/ink_log/src/source_location.hpp",
+   "mtime_ns": 1793351789464050093,
+   "size": 9954
+  },
+  {
+   "path": "/home/firma/Documents/my_cpp_projects/ink_log/src/time.hpp",
+   "mtime_ns": 1798000688131190714,
+   "size": 10736
+  },
+  {
+   "path": "/home/firma/Documents/my_cpp_projects/ink_log/src/record_metadata.hpp",
+   "mtime_ns": 1797873706951435715,
+   "size": 2626
+  },
+  {
+   "path": "/home/firma/Documents/my_cpp_projects/ink_log/src/format.hpp",
+   "mtime_ns": 1797913342001878593,
+   "size": 14459
+  },
+  {
+   "path": "/home/firma/Documents/my_cpp_projects/ink_log/src/raw_pattern.hpp",
+   "mtime_ns": 1797917288603705658,
+   "size": 10012
+  },
+  {
+   "path": "/home/firma/Documents/my_cpp_projects/ink_log/src/multiline.hpp",
+   "mtime_ns": 1797917288607209651,
+   "size": 4091
+  },
+  {
+   "path": "/home/firma/Documents/my_cpp_projects/ink_log/src/echo.hpp",
+   "mtime_ns": 1797701088863531275,
+   "size": 5092
+  },
+  {
+   "path": "/home/firma/Documents/my_cpp_projects/ink_log/src/sink_list.hpp",
+   "mtime_ns": 1797876040933124067,
+   "size": 4534
+  },
+  {
+   "path": "/home/firma/Documents/my_cpp_projects/ink_log/src/stream_io.hpp",
+   "mtime_ns": 1797876040933583233,
+   "size": 6300
+  },
+  {
+   "path": "/home/firma/Documents/my_cpp_projects/ink_log/src/console_sink.hpp",
+   "mtime_ns": 1797921853789850048,
+   "size": 7406
+  },
+  {
+   "path": "/home/firma/Documents/my_cpp_projects/ink_log/src/file_sink.hpp",
+   "mtime_ns": 1797917301256714316,
+   "size": 4331
+  },
+  {
+   "path": "/home/firma/Documents/my_cpp_projects/ink_log/src/rotating_file_sink.hpp",
+   "mtime_ns": 1797939540050175665,
+   "size": 8952
+  },
+  {
+   "path": "/home/firma/Documents/my_cpp_projects/ink_log/src/json_sink.hpp",
+   "mtime_ns": 1797876040935446296,
+   "size": 8005
+  },
+  {
+   "path": "/home/firma/Documents/my_cpp_projects/ink_log/src/sink_requirements.hpp",
+   "mtime_ns": 1797873738977001279,
+   "size": 10426
+  },
+  {
+   "path": "/home/firma/Documents/my_cpp_projects/ink_log/src/dispatch_plan.hpp",
+   "mtime_ns": 1797934335745495713,
+   "size": 23880
+  },
+  {
+   "path": "/home/firma/Documents/my_cpp_projects/ink_log/src/memory.hpp",
+   "mtime_ns": 1797926886707310427,
+   "size": 25747
+  },
+  {
+   "path": "/home/firma/Documents/my_cpp_projects/ink_log/src/signal.hpp",
+   "mtime_ns": 1787630754323366803,
+   "size": 4464
+  },
+  {
+   "path": "/home/firma/Documents/my_cpp_projects/ink_log/src/serialize.hpp",
+   "mtime_ns": 1797873840222393426,
+   "size": 2285
+  },
+  {
+   "path": "/home/firma/Documents/my_cpp_projects/ink_log/src/async_core.hpp",
+   "mtime_ns": 1797934137264433203,
+   "size": 43970
+  },
+  {
+   "path": "/home/firma/Documents/my_cpp_projects/ink_log/src/trampoline.hpp",
+   "mtime_ns": 1797934137264129076,
+   "size": 7279
+  },
+  {
+   "path": "/home/firma/Documents/my_cpp_projects/ink_log/src/logger_base.hpp",
+   "mtime_ns": 1793329742802898893,
+   "size": 5140
+  },
+  {
+   "path": "/home/firma/Documents/my_cpp_projects/ink_log/src/sync_logger.hpp",
+   "mtime_ns": 1797934205424962399,
+   "size": 15758
+  },
+  {
+   "path": "/home/firma/Documents/my_cpp_projects/ink_log/src/async_format.hpp",
+   "mtime_ns": 1797853880675774438,
+   "size": 8822
+  },
+  {
+   "path": "/home/firma/Documents/my_cpp_projects/ink_log/src/async_logger.hpp",
+   "mtime_ns": 1797934169832648602,
+   "size": 42350
+  },
+  {
+   "path": "/home/firma/Documents/my_cpp_projects/ink_log/src/pipe.hpp",
+   "mtime_ns": 1797824302251248848,
+   "size": 17124
+  },
+  {
+   "path": "/home/firma/Documents/my_cpp_projects/ink_log/src/shared_backend.hpp",
+   "mtime_ns": 1797856553360131596,
+   "size": 4098
+  },
+  {
+   "path": "/home/firma/Documents/my_cpp_projects/ink_log/src/macros.hpp",
+   "mtime_ns": 1797876538445420050,
+   "size": 11823
+  },
+  {
+   "path": "/home/firma/Documents/my_cpp_projects/ink_log/src/public_api.hpp",
+   "mtime_ns": 1797936367670427113,
+   "size": 55714
+  }
+ ]
+}

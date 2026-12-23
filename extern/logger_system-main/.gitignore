@@ -1,0 +1,88 @@
+# Build directories
+/build*/
+out/
+cmake-build-*/
+.build/
+
+# IDE specific files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Compiled files
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dylib
+*.dll
+*.exe
+
+# CMake
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+install_manifest.txt
+compile_commands.json
+CTestTestfile.cmake
+_deps/
+*.cmake
+!cmake/*.cmake
+!vcpkg-ports/**/*.cmake
+
+# Testing
+Testing/
+test_results/
+*.log
+
+# Documentation
+docs/build/
+docs/html/
+docs/latex/
+
+# Package files
+*.tar.gz
+*.zip
+
+# Temporary files
+*.tmp
+*.temp
+*.bak
+.cache/
+
+# Benchmark results
+benchmark_results/
+benchmarks/results/
+
+# Auto-generated performance metrics (CI/CD)
+docs/performance/badges/
+docs/performance/charts/
+docs/performance/performance_history.json
+
+# Coverage
+*.gcda
+*.gcno
+*.gcov
+coverage/
+*.info
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Dependencies
+vcpkg_installed/
+conan/
+.conan/
+common_system/
+NEED_TO_IMPROVEMENT.md
+
+# Documentation
+documents/
+thread_system/
