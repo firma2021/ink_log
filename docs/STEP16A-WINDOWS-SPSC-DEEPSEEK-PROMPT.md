@@ -1,39 +1,60 @@
-# Step 16A · Windows SPSC 原生双镜像映射与回退验证
+# Step 16A · Linux、Windows、macOS 统一使用原生双镜像 SPSC
 
-请在 `ink_log` 仓库直接实现 Windows 双镜像映射。本文取代上一版“Windows 只使用普通缓冲区”的建议。正常路径使用两个相邻视图映射同一份页文件支持的 section。普通单块缓冲只在不具备双映射条件或初始化失败时使用。本轮必须给出原生镜像成功的独立证据，全部回退也能通过常规日志测试的结果不足以验收。
+请在 `ink_log` 仓库直接完成三端实施、回归与验证。本版取代前两版 Step 16A 提示词。用户要求一步到位，**所有成功初始化的异步队列都必须拥有真实双镜像。映射失败立即报告错误，禁止切换到单映射、堆缓冲、跳尾填充或复制拼接。** Windows 与 macOS 在同一轮实施，Linux 也取消已有的单映射回退。同步日志保持独立。
 
-先阅读 `src/memory.hpp`、`src/async_core.hpp`、`src/async_logger.hpp`、`test/07_ring_buffer_test.cpp`、`test/25_spsc_wrap_test.cpp`、`test/26_overflow_policy_test.cpp`、`examples/22_platform_probe.cpp`、`scripts/ci_check.sh` 和 `.github/workflows/ci.yml`。原 Step 16 的消费者构建配置与能力探针分类仍独立跟踪。
+先读 `src/memory.hpp`、`src/async_core.hpp`、`src/async_logger.hpp`、`src/trampoline.hpp`、`test/07_ring_buffer_test.cpp`、`test/25_spsc_wrap_test.cpp`、`test/26_overflow_policy_test.cpp`、`test/CMakeLists.txt`、`examples/22_platform_probe.cpp`、`scripts/ci_check.sh`、`scripts/verify_release.sh`、`.github/workflows/ci.yml`。原 Step 16 的消费者配置与能力分类独立跟踪。保留 `/Zc:preprocessor`、三个既有性能回滚开关、公开日志 API、日志字节、SPSC 帧格式和版本号。本轮不发布。
 
-## 1. 基线与 API 约束
+## 1. 基线和完成条件
 
-[基线 run 51391066863](https://github.com/firma2021/ink_log/actions/runs/51391066863) 对应 `51facaf`。Ubuntu GCC、Clang + libstdc++、ASan+UBSan 和 TSan 通过，libc++ 正式构建跳过，macOS 取消。按用户提供的 [Windows 日志](https://github.com/firma2021/ink_log/actions/runs/51391066863/job/158785519652)，`/Zc:preprocessor` 已生效，Release 构建 244/244，CTest 13/44 通过，31 个测试报 `MirroredMemoryMapping: primary MapViewOfFileEx failed`。原日志没有 Win32 错误码。
+[基线 run 51391066863](https://github.com/firma2021/ink_log/actions/runs/51391066863) 对应 `51facaf`。Ubuntu GCC、Clang + libstdc++、ASan+UBSan、TSan 通过，libc++ 正式构建跳过，macOS 取消且无执行步骤。按用户提供的 [Windows 日志](https://github.com/firma2021/ink_log/actions/runs/51391066863/job/158785519652)，Release 构建 244/244，CTest 13/44 通过，31 个失败均报 `MirroredMemoryMapping: primary MapViewOfFileEx failed`，没有原生错误码。
 
-- [MapViewOfFileEx](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-mapviewoffileex) 要求指定地址可用。当前 `VirtualAlloc(MEM_RESERVE)` 普通预留仍占用地址。不要释放预留再尝试抢占同一地址。
-- 以微软 [VirtualAlloc2 的 Scenario 1](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualalloc2) 为实现参考，结合 [VirtualFree](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualfree)、[MapViewOfFile3](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-mapviewoffile3) 和 [UnmapViewOfFileEx](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-unmapviewoffileex) 的具体契约。
-- 官方示例保守检查 `dwAllocationGranularity`。`MapViewOfFile3` 文档明确，`MEM_REPLACE_PLACEHOLDER` 免除 `BaseAddress` 和 `Offset` 通常的 64 KiB 对齐要求，`ViewSize` 仍须页对齐且与占位符大小完全一致。调用 `GetSystemInfo` 记录 `dwPageSize` 和 `dwAllocationGranularity`。不要把所有小于 64 KiB 的队列一律判为不支持，也不要承诺所有系统都能镜像 4 KiB。
+三端使用同一个 SPSC 读写算法。仅初始化、释放、系统能力与错误报告因平台不同。成功后两个相邻、等长、可读写的虚拟区间别名到同一份后备存储。两个方向的写入都立即可见。禁止将 `is_mirrored()` 写死为 true 来代替证据。默认构造和被移走的空对象没有有效映射。原来只有普通单映射的其他系统应明确记录异步不支持的边界，不得悄悄保留普通队列，也不能让仅使用同步日志的用户因异步 API 缺失而无条件编译失败。
 
-## 2. Windows 初始化与所有权
+## 2. 先拆开逻辑容量和单个映射视图长度
 
-将逻辑限制在 `_WIN32` 和初始化、销毁阶段。设 `C` 为现有规则得到的逻辑容量，沿用现有零容量、倍增溢出和 `bit_ceil` 校验。不改变调用者看到的容量，也不要在两个视图之间留空隙。
+当前 `SpscRingBuffer` 把队列容量、地址掩码、首段终点和消费者归一化距离绑定为同一个值。仓库中 `test/26_overflow_policy_test.cpp` 有 64 B 队列，`test/07_ring_buffer_test.cpp` 有 1 KiB 队列，`test/25_spsc_wrap_test.cpp` 有 2 KiB 和 4 KiB 队列。不能简单把用户可用容量扩大到平台粒度，也不能让这些队列全部拒绝初始化。
 
-1. 探测 SDK 和运行时能力。优先用类型正确的动态解析，确认当前系统实际可用的导出模块，避免静态导入使旧系统在进入回退逻辑之前就加载失败。旧 SDK 缺声明时编译普通路径。保持单头文件可独立使用，不能强制下游修改 `_WIN32_WINNT` 或依赖未声明的额外链接库。当前 Windows CI 使用支持这些 API 的 SDK，必须编译并实际运行原生路径。
-2. 当 API 可用且 `C` 为系统页大小的整数倍时，尝试 `VirtualAlloc2` 以 `MEM_RESERVE | MEM_RESERVE_PLACEHOLDER`、`PAGE_NOACCESS` 预留 `2*C`。用 `VirtualFree(base, C, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)` 拆成两个相邻、各长 `C` 的占位符。拆分前只拥有一个占位符，成功后分别管理两段。
-3. 用 `CreateFileMappingW(INVALID_HANDLE_VALUE, …, PAGE_READWRITE, …)` 建立大小恰为 `C` 的匿名 section。先扩展为 64 位再拆分高低 DWORD，避免在 32 位 `size_t` 上右移 32 位。
-4. 两次 `MapViewOfFile3` 使用同一 section、当前进程、偏移 0、长度 `C`、`MEM_REPLACE_PLACEHOLDER` 和 `PAGE_READWRITE`，分别替换 `base` 和 `base+C`。核对返回地址。每次成功后该段所有权从占位符转为视图。仅在两段均成功时发布 `mapped_base`、`mapped_capacity=C` 和 `mirrored=true`。建立两个视图后可关闭 section 句柄，视图保留引用。
-5. 使用尽量简单的局部 RAII。出错时立即保存失败步骤与 `GetLastError()`，再清理资源。未替换的占位符用 `VirtualFree(address, 0, MEM_RELEASE)`，已映射的视图按官方示例各用 `UnmapViewOfFileEx(address, 0)` 或等价且有依据的 API 解除一次。不要对解除后的视图再释放普通预留。尤其检查第二个映射失败时第一段为视图、第二段仍为占位符。句柄只关闭一次。析构不抛异常，移动构造和移动赋值必须转移完整资源状态，兼容空对象、自移动和覆盖非空对象。
-6. API 不可用、容量非页对齐或镜像尝试失败且清理完成后，使用 `VirtualAlloc(nullptr, C, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)`，设置 `mirrored=false`，复用原有非镜像跳尾协议。析构仅调用一次 `VirtualFree(base, 0, MEM_RELEASE)`。若回退也失败，异常包含容量、失败步骤及各自真实错误码。对不满足条件的情况记录原因，不编造 Win32 错误码。初始化诊断通过测试或探针提供，正常日志热路径不得增加系统调用、全局锁、动态分配或递归记录日志。
+- `Q` 为原有请求按 `normalize_capacity` 取整后的逻辑容量，仍由 `SpscRingBuffer::capacity()` 返回。`write_limit`、读写位置快照、可用空间、满队列、超大帧拒绝、Block/Drop、批量发布阈值和 flush 目标只使用 `Q`。任何时刻可积压字节数不超过 `Q`。
+- `M` 为每个真实映射视图长度，也是别名间距。选择满足平台粒度、`M >= Q` 且为 2 的幂的最小适用值。建议对已知为 2 的幂的系统粒度 `G` 取 `max(Q, G)`。Linux/macOS 运行时读取系统页大小，Windows 这一版直接采用 `GetSystemInfo().dwAllocationGranularity` 作为保守的最小间距，并验证它兼容 `dwPageSize`。若粒度不合法、尺寸转换失败或 `2*M` 溢出，分配前明确报错。避免对不可表示的值调用 `bit_ceil`。底层映射对象单独暴露真实视图长度，明确低层 `capacity()`、`buffer_end()` 的语义并迁移全部调用点。
+- 地址按 `absolute_position & (M - 1)` 定位。两个视图区间为 `[base, base+M)`、`[base+M, base+2*M)`。首段终点用 `base+M`，跨界后的下一条帧起点减 `M`。`src/async_core.hpp` 的 `normalize_span_position()` 目前有 `end - ring.capacity()`，当 `M > Q` 时必错。统一由 ring 负责归一化，覆盖 `poll_once()` 与 `flush_all()` 成功及异常路径。不要改变单条跨界记录内部的连续指针关系。非平凡闭包在原构造地址析构且只析构一次。
+- 例子：逻辑容量 4096，macOS 页为 16384 时，`Q=4096`、`M=16384`。写满 4096 字节立即判满。分批写入和消费累计经过 16384 字节后才发生地址回绕。Windows 用 65536 作为间距时同理。一个跨度内最多访问 `Q <= M` 字节，无须跳尾。小队列的后备存储增至 `M`，虚拟地址占 `2*M`，在文档中量化这一代价，不把虚拟地址数等同于常驻物理内存。
+- 本地已用 Linux `memfd_create` 和两个 `MAP_SHARED` 视图做独立布局实验。`(Q,M)` 取 `(64,4096)`、`(2048,4096)`、`(4096,16384)`、`(4096,65536)`、`(65536,65536)`、`(262144,262144)`，每组 30000 次随机读写并覆盖计数器溢出，结果通过。该实验仅证明布局可行，需在真实 `SpscRingBuffer` 上重建回归测试。
 
-## 3. 双镜像必须可证明，回退必须可测试
+## 3. 三个平台的唯一实现
 
-- 在当前 `windows-latest` x64 MSVC 任务中，对 64 KiB、默认 256 KiB 明确断言镜像成功。分别从两边写入、从另一边读取，检查首尾和中间位置。再让一个记录跨过尾部，验证连续写入、读取和队首可见字节。`REQUIRE(is_mirrored())` 必须在访问第二段之前执行，不能用 `if (is_mirrored())` 包住唯一的成功断言。仅当运行环境契约明确要求时启用这一严格检查，旧系统的普通用户构建仍允许回退。
-- 2 KiB、4 KiB、非二次幂请求和按页大小选择的样例单独验证。容量不满足页对齐时要求走普通路径。若 4 KiB 正好为一页，实际尝试并记录模式与结果，若镜像失败给出具体 API、错误码和回绕证据。不能通过扩大队列来改变 Block/Drop 行为。`examples/22_platform_probe.cpp` 现有 4096 字节探针要保留，增加默认容量探针，分别输出容量、页大小、分配粒度和模式。
-- 调整 `test/25_spsc_wrap_test.cpp` 的 `kExpectMirrored`。保留 Linux 正常镜像和强制回退的明确断言，Apple 和其他仅支持普通映射的 POSIX 目标按非镜像验收。Windows 分成强制镜像成功、强制普通路径、按系统能力验证小容量三类。不要让期望值等于被测返回值。保留所有跨尾、短尾、精确填满、读进度、析构排空、ManualPump、Block/Drop 和 FlushEvery 断言。
-- 用仅测试启用的局部封装或钩子，分别模拟 API 不可用、预留失败、拆分失败、创建 section 失败、第一和第二视图失败、最终普通分配失败。检查每个阶段释放和关闭次数、错误来源、回退后可继续写入。覆盖镜像与普通路径之间移动赋值、重复构造销毁、非平凡闭包跨尾后仅消费和析构一次。不得依赖人为耗尽系统内存。测试控制代码不得进入正式头的有效预处理结果。
-- 用 Windows 测试专用编译定义或独立 CTest 目标确保真实 CI 必须执行原生镜像断言。让 Windows 任务明确检查镜像用例实际执行，记录日志并归档。在测试副本中强制所有映射回退一次，确认原生镜像验收会失败而普通回退测试通过。普通 API 测试全部通过不能代替这条证据。
+### Windows x64 / MSVC
 
-## 4. 验收和交付
+采用微软 [VirtualAlloc2 示例 1](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualalloc2)、[VirtualFree](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualfree)、[MapViewOfFile3](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-mapviewoffile3)、[UnmapViewOfFileEx](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-unmapviewoffileex)。删除普通 `MEM_RESERVE` 后在保留区调用 `MapViewOfFileEx` 的错误实现。禁止先释放地址再抢占。
 
-- 不改 Linux 和其他 POSIX 生产路径、公开 API、帧布局、日志语义、回滚宏和版本号。保留 MSVC `/Zc:preprocessor`。不在本轮重写 SPSC 或引入新的调度策略。
-- 修改模块化源码后执行 `python3 amalgamate.py src/log.hpp -o log.hpp --force` 和 `python3 scripts/check_single_header.py`。本机增量验证 Linux GCC/Clang 的 07、17、25 正常和强制回退、26、39、42、43 及完整 Release CTest。
-- 在有授权的 Windows runner 上运行 Release 和 Debug 全量 CTest、示例 13–22、单头和模块化编译、安装消费者、平台探针。原有 Windows 44 个、Linux 45 个目标均需保留，新增目标更新清单。记录原 31 个失败是否消失，若有新问题列出首个失败和诊断。仅有 Linux 或模拟结果时标记 Windows 待实测。
-- 更新 `docs/COMPATIBILITY.md`，生成 `docs/STEP16A-WINDOWS-SPSC-RESULT.md`。列出各容量模式、真实双向别名证据、失败清理结果、工具链、提交号、运行链接和未验证项。无需假设双镜像一定更快，未做同条件 A/B 时不声称加速倍数。未获明确授权不得推送、触发远程工作流、打标签或发布。
+1. 确认 SDK 声明和系统导出可用。使用类型正确的动态解析或明确的受支持 SDK/链接契约，保持安装消费者和单头文件可用。所需 API 缺失时异步初始化明确失败。记录 Windows 10 1803 及相应 API 能力要求，具体支持按实际工具链和实测系统声明。不要用旧 API 或普通内存重试。
+2. `VirtualAlloc2` 用 `MEM_RESERVE | MEM_RESERVE_PLACEHOLDER`、`PAGE_NOACCESS` 取得 `2*M`。`VirtualFree(base, M, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)` 拆成两个相邻、各长 `M` 的占位符。拆分前拥有一段，成功后拥有两段。
+3. `CreateFileMappingW` 建立大小为 `M` 的页文件支持的匿名 section。先转为 64 位再拆高低 DWORD。两次 `MapViewOfFile3` 使用同一 section、当前进程、偏移 0、大小 `M`、`MEM_REPLACE_PLACEHOLDER`、`PAGE_READWRITE`，目标分别为 `base` 和 `base+M`。核对返回地址。只有两段都成功后才发布可用对象。
+4. 每次替换成功，占位符的所有权转为映射视图。未替换的占位符分别 `VirtualFree(address, 0, MEM_RELEASE)`，已替换的视图分别 `UnmapViewOfFileEx(address, 0)`，不再对已解除的视图调用普通 `VirtualFree`。section 句柄关闭一次。第二个映射失败时尤其要分别处理第一段视图与第二段占位符。在清理前立即保存原始 `GetLastError()`。
+
+### macOS / AppleClang，覆盖 Intel 与 Apple Silicon 的页大小差异
+
+推荐同进程 Mach VM。依据 [Apple mach_vm_remap](https://developer.apple.com/documentation/kernel/1402218-mach_vm_remap)、[XNU mach_vm.defs](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/mach/mach_vm.defs)、[XNU vm_statistics.h](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/mach/vm_statistics.h) 和 [Apple 平台架构差异说明](https://developer.apple.com/documentation/apple-silicon/addressing-architectural-differences-in-your-macos-code)。`__APPLE__` 的 macOS 分支要放在通用 Unix 分支之前，核对用户态 macOS SDK 头文件和声明，不把 iOS 等其他目标写成已验证。
+
+1. 动态取得当前进程页大小，不按 CPU 名称写死 4 KiB 或 16 KiB。对 `mach_vm_address_t`、`mach_vm_size_t` 和指针转换检查范围。
+2. `mach_vm_allocate(mach_task_self(), &base, 2*M, VM_FLAGS_ANYWHERE)` 一次性取得完整区间。再在同一任务内用 `mach_vm_remap` 将源 `[base,base+M)` 共享到目标 `[base+M,base+2*M)`。目标地址精确指定，`mask=0`、`VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE`、`copy=FALSE`，使用合适的继承策略。仅覆盖自己已分配的后半段，不提前释放地址，不使用 `VM_FLAGS_ANYWHERE` 选择第二个地址。
+3. 检查 `kern_return_t`、返回目标地址和当前读写权限。成功后释放整个仍由该对象拥有的 `2*M` 区间，失败按真实持有状态用 `mach_vm_deallocate` 清理，避免重复释放。报告原始返回码和可用的 Mach 错误描述。不得借助私有 API、额外权限或外部依赖。
+4. 在 macOS runner 上先运行只依赖映射层的原生探针。它应在完整日志库的 chrono tzdb 检查前独立运行，即使 Apple libc++ 暂缺时区功能，也能给出 Mach 映射的真实结论。映射探针通过和完整库通过分别记录。
+
+### Linux
+
+保留 `mmap` 预留 `2*M` 后在自己持有的两半上使用同一个 fd、偏移 0、`MAP_SHARED | MAP_FIXED` 的双映射。删除所有镜像失败后另建普通缓冲区的生产分支。当前 `shm_open` 名称只有 PID，并发初始化时 `O_EXCL` 可冲突。本轮保留 `shm_open`，使用进程标识、进程内唯一序号等生成互不冲突的名字，创建成功及时 unlink，明确处理创建与 unlink 失败。禁止失败后换另一套实现。核对 `off_t` 范围，保留原有 Linux 正常路径的性能特征。原生错误立即保存 `errno`，正确清理 fd 与已拥有的映射区域。
+
+## 4. 删除普通回绕路径，保留正确性保障
+
+- 移除仅为普通单映射服务的短尾填充、跳尾标记、`publish_skip_marker`、`writable_extent` 截断和每帧模式分支。审计 `async_core.hpp` 和 `async_logger.hpp` 的两条写入及两条消费路径。可保留对异常帧长度或空分发指针的防御检查，但不得再用标记作为正常协议。保留队列满时的等待、通知、超大记录和丢弃统计语义。
+- `write_span_spec` 与精确 `write_span` 继续按逻辑可用空间判断。超出逻辑容量的请求不能因底层映射更大而被接纳。保留既有内存序、读进度批量发布、flush 票据、生命周期和 TLS MRU。热路径不增加额外的系统调用、锁、动态分配、取模或每条记录的平台判断。
+- 所有资源以 RAII 管理，覆盖移动赋值覆盖非空对象、自移动及析构。发生错误时向调用方明确报告平台、失败 API、`Q`、`M` 和原始错误信息。队列在生产线程首次使用时惰性创建，验证异常穿过实际调用链的表现。禁止从 `noexcept` 漏出异常导致终止、注册半初始化上下文、写入失效 TLS 条目、把初始化失败计作普通 Drop 或让 `flush/stop` 等待不存在的生产者。不要在错误处理中递归记录日志。
+
+## 5. 必须通过的验证
+
+1. 三端为每个成功实例断言镜像成立。在访问第二视图前确认构造成功，分别从两边写首、中、尾字节并从另一边读回。让完整帧跨 `M` 边界，验证连续写入、读取、下一帧归一化和非平凡闭包恰好析构一次。禁止条件跳过双向别名断言，禁止把两份独立存储伪装为镜像。
+2. 扩展 07、25、26，覆盖 64 B、1/2/4/16/64/256 KiB、非二次幂、等容量、超容量和倍增溢出。必须同时测 `M == Q`、`M > Q`。当 `M > Q` 时，循环提交并消费多批直到靠近真实镜像边界，不能一次申请 `M-1` 字节。另用测试专用布局参数在 Linux 复现 16/64 KiB 间距。验证填满 `Q` 后拒绝多 1 B、释放后恢复、并发生产消费、ManualPump、后台排空、`FlushEvery`、异常恢复和多 Core 同时首次写入。
+3. 将 Linux `25_spsc_fallback_test` 替换为三端适用的映射失败及清理测试，更新 `test/CMakeLists.txt`、`scripts/ci_check.sh`、`scripts/verify_release.sh`、平台探针及 CI 清单。测试专用故障注入覆盖创建、预留、拆分、第一/第二视图、Mach 分配和重映射等适用失败点。检查错误可观察、资源恰好释放、后续独立创建成功。保留先前覆盖的跨尾、计数、交付与析构保证，不以删除旧目标来减少覆盖。
+4. 为三端设置独立的映射探针，直接使用生产映射代码。输出系统、CPU、页大小、粒度、`Q`、`M`、`is_mirrored`、别名及跨尾结果。先验证原生能力，再运行完整库矩阵。让 CI 对探针缺失、别名不一致或未执行给出明确失败或未验证状态。可在本地临时副本用两个独立后备对象做负向对照，证明别名断言会失败。不能把模拟或仅编译算作平台通过。
+5. 重新生成 `log.hpp` 并执行 `python3 scripts/check_single_header.py`。Linux GCC/Clang 跑 Release、Debug 全量 CTest 和 ASan+UBSan、TSan；Windows MSVC、macOS AppleClang 通过已获授权的 runner 跑原生探针、Release/Debug、示例 13–22、安装消费者、模块化头和单头。更新测试清单，保留全部相关目标和回滚测试。证据按实际命令、架构和配置记录，macOS runner 未分配时应写成未运行。未获明确授权不得推送、触发远程任务、打标签或发布。
+6. 更新 `README.md`、`docs/COMPATIBILITY.md`，生成 `docs/STEP16A-WINDOWS-SPSC-RESULT.md`，标题涵盖三端。记录取消回退的兼容影响、支持条件、资源成本、真实错误码、映射层与整库结果、Windows 原 31 个失败的处理、各 job 链接和未覆盖项。没有实测的性能收益不得写成结论。完成后停止，等待独立复审。
