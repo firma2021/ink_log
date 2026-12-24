@@ -10,6 +10,7 @@
 #include <cstring>
 #include <filesystem>
 #include <format>
+#include <limits>
 #include <string>
 #include <utility>
 #ifdef INK_LOG_ROTATING_TEST_HOOKS
@@ -39,6 +40,32 @@ inline void fail_next_open_once() noexcept
 }
 
 inline void clear() noexcept { fail_next_open_count.store(0, std::memory_order_relaxed); }
+
+inline std::atomic<long long> now_override_ns {std::numeric_limits<long long>::min()};
+
+inline void set_now_override(std::chrono::system_clock::time_point tp) noexcept
+{
+    const auto ns =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(tp.time_since_epoch()).count();
+    now_override_ns.store(static_cast<long long>(ns), std::memory_order_relaxed);
+}
+
+inline void clear_now_override() noexcept
+{
+    now_override_ns.store(std::numeric_limits<long long>::min(), std::memory_order_relaxed);
+}
+
+inline bool has_now_override() noexcept
+{
+    return now_override_ns.load(std::memory_order_relaxed) !=
+           std::numeric_limits<long long>::min();
+}
+
+inline std::chrono::system_clock::time_point now_override_value() noexcept
+{
+    return std::chrono::system_clock::time_point {
+        std::chrono::nanoseconds {now_override_ns.load(std::memory_order_relaxed)}};
+}
 } // namespace ink_log_rotating_test_hook
 #endif
 
@@ -84,7 +111,8 @@ public:
           written(other.written),
           log_day(other.log_day),
           last_flush(other.last_flush),
-          rotation_index(other.rotation_index)
+          rotation_index(other.rotation_index),
+          reopen_pending(other.reopen_pending)
     {}
 
     RotatingFileSink& operator=(RotatingFileSink&& other) noexcept
@@ -100,6 +128,7 @@ public:
             log_day = other.log_day;
             last_flush = other.last_flush;
             rotation_index = other.rotation_index;
+            reopen_pending = other.reopen_pending;
         }
         return *this;
     }
@@ -133,12 +162,17 @@ public:
 private:
     void write_impl(const FormattedMsg& msg, ErrorHandler const& error_handler)
     {
-        const auto now = std::chrono::system_clock::now();
+        const auto now = current_time();
         const auto len = static_cast<std::size_t>(msg.total_len);
 
         // 按本地日期轮转（非 UTC）
         const auto local_now = std::chrono::floor<std::chrono::days>(
             std::chrono::zoned_time {std::chrono::current_zone(), now}.get_local_time());
+
+        // 上一次 rotate() 打开失败后，下一次写必须先按原目标重新打开；
+        // 不重复执行备份迁移或递增轮转索引。打开成功后再重新检查日期/大小。
+        if (reopen_pending) { open_file(now); }
+
         if (local_now != log_day)
         {
             log_day = local_now;
@@ -149,6 +183,11 @@ private:
         {
             ++rotation_index;
             rotate(now);
+        }
+
+        if (!file)
+        {
+            throw LogError {"RotatingFileSink: internal error: no open file before write"};
         }
 
         // RotatingFileSink 独占 FILE*，使用无锁写入（来自 Chronicle）
@@ -170,6 +209,9 @@ private:
             std::fclose(file);
             file = nullptr;
         }
+        // 从关闭旧文件开始，任何后续失败都留下待重开状态；下一次写只重试
+        // open_file，不再重复备份迁移/计数，避免掩盖错误或写入空 FILE*。
+        reopen_pending = true;
 
         // 删除超出上限的备份
         if (config.max_backup_files > 0)
@@ -196,7 +238,7 @@ private:
         open_file(tp);
     }
 
-    FILE* open_append(const std::filesystem::path& path) noexcept
+    FILE* open_append(const std::filesystem::path& path)
     {
 #ifdef INK_LOG_ROTATING_TEST_HOOKS
         if (ink_log_rotating_test_hook::consume_open_failure())
@@ -205,7 +247,8 @@ private:
             return nullptr;
         }
 #endif
-        return std::fopen(path.string().c_str(), "ab");
+        const auto native_path = path.string();
+        return std::fopen(native_path.c_str(), "ab");
     }
 
     void open_file(std::chrono::system_clock::time_point tp)
@@ -224,6 +267,7 @@ private:
                 {
                     written = existing_size;
                     last_flush = tp;
+                    reopen_pending = false;
                     return;
                 }
             }
@@ -244,6 +288,7 @@ private:
                 {
                     written = existing_size;
                     last_flush = tp;
+                    reopen_pending = false;
                     return;
                 }
             }
@@ -255,12 +300,25 @@ private:
         file = open_append(current_path);
         if (!file)
         {
+            const int error = errno;
             throw LogError {std::string {"RotatingFileSink: failed to open file '"} +
-                            current_path.string() + "' errno: " + std::to_string(errno) +
-                            " error: " + std::strerror(errno)};
+                            current_path.string() + "' errno: " + std::to_string(error) +
+                            " error: " + std::strerror(error)};
         }
         written = 0;
         last_flush = tp;
+        reopen_pending = false;
+    }
+
+    static std::chrono::system_clock::time_point current_time() noexcept
+    {
+#ifdef INK_LOG_ROTATING_TEST_HOOKS
+        if (ink_log_rotating_test_hook::has_now_override())
+        {
+            return ink_log_rotating_test_hook::now_override_value();
+        }
+#endif
+        return std::chrono::system_clock::now();
     }
 
     void init()
@@ -277,7 +335,7 @@ private:
             std::filesystem::create_directories(dir);
         }
 
-        const auto now = std::chrono::system_clock::now();
+        const auto now = current_time();
         // 使用本地日期（非 UTC），符合用户直觉
         log_day = std::chrono::floor<std::chrono::days>(
             std::chrono::zoned_time {std::chrono::current_zone(), now}.get_local_time());
@@ -308,4 +366,5 @@ private:
     std::chrono::local_days log_day {};
     std::chrono::system_clock::time_point last_flush;
     std::size_t rotation_index = 0;
+    bool reopen_pending = false;
 };

@@ -5,7 +5,7 @@
   "/home/firma/Documents/my_cpp_projects/ink_log/src",
   "/home/firma/Documents/my_cpp_projects/ink_log"
  ],
- "output_mtime_ns": 1798079683427859183,
+ "output_mtime_ns": 1798107214759200106,
  "files": [
   {
    "path": "/home/firma/Documents/my_cpp_projects/ink_log/src/log.hpp",
@@ -74,8 +74,8 @@
   },
   {
    "path": "/home/firma/Documents/my_cpp_projects/ink_log/src/rotating_file_sink.hpp",
-   "mtime_ns": 1798079683350831836,
-   "size": 10118
+   "mtime_ns": 1798107173341953999,
+   "size": 12254
   },
   {
    "path": "/home/firma/Documents/my_cpp_projects/ink_log/src/json_sink.hpp",

@@ -2,6 +2,7 @@
 #include "test_sinks.hpp"
 #include "test_temp_path.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <catch2/catch_test_macros.hpp>
 #include <chrono>
@@ -20,9 +21,6 @@
 #include <thread>
 #include <utility>
 #include <vector>
-#ifdef __unix__
-    #include <unistd.h>
-#endif
 
 namespace
 {
@@ -866,6 +864,60 @@ std::string read_all_bytes(const std::filesystem::path& path)
     return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
 }
 
+std::vector<std::pair<std::string, std::string>> snapshot_prefixed_files(
+    const std::filesystem::path& dir, std::string_view prefix)
+{
+    std::vector<std::pair<std::string, std::string>> files;
+    std::error_code ec;
+    if (!std::filesystem::exists(dir, ec)) { return files; }
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec))
+    {
+        if (!entry.is_regular_file(ec)) { continue; }
+        const auto name = entry.path().filename().string();
+        if (!name.starts_with(std::string {prefix})) { continue; }
+        files.emplace_back(name, read_all_bytes(entry.path()));
+    }
+    std::sort(files.begin(), files.end());
+    return files;
+}
+
+void require_same_file_snapshot(
+    const std::vector<std::pair<std::string, std::string>>& before,
+    const std::vector<std::pair<std::string, std::string>>& after)
+{
+    REQUIRE(before.size() == after.size());
+    for (std::size_t i = 0; i < before.size(); ++i)
+    {
+        INFO("before file=" << before[i].first << " after file=" << after[i].first);
+        REQUIRE(before[i].first == after[i].first);
+        REQUIRE(before[i].second == after[i].second);
+    }
+}
+
+std::chrono::system_clock::time_point utc_noon_2024(int month, int day)
+{
+    const auto ymd = std::chrono::year {2024} / std::chrono::month {static_cast<unsigned>(month)} /
+                     std::chrono::day {static_cast<unsigned>(day)};
+    return std::chrono::system_clock::time_point {
+        std::chrono::sys_days {ymd} + std::chrono::hours {12}};
+}
+
+#ifdef INK_LOG_ROTATING_TEST_HOOKS
+struct RotatingHookGuard
+{
+    RotatingHookGuard()
+    {
+        ink_log_rotating_test_hook::clear();
+        ink_log_rotating_test_hook::clear_now_override();
+    }
+    ~RotatingHookGuard()
+    {
+        ink_log_rotating_test_hook::clear();
+        ink_log_rotating_test_hook::clear_now_override();
+    }
+};
+#endif
+
 std::filesystem::path rotating_path_for(const std::filesystem::path& base, std::size_t index)
 {
     auto p = base.parent_path();
@@ -1191,7 +1243,7 @@ TEST_CASE("0.2 RotatingFileSink write/rotation failure recovery keeps flush_inte
 {
     std::error_code ec;
     const auto dir = std::filesystem::temp_directory_path() /
-                     ("ink_log_rot_recover_" + std::to_string(static_cast<long>(::getpid())));
+                     ("ink_log_rot_recover_" + std::to_string(static_cast<long>(process_id())));
     std::filesystem::remove_all(dir, ec);
     std::filesystem::create_directories(dir, ec);
     REQUIRE_FALSE(ec);
@@ -1257,4 +1309,127 @@ TEST_CASE("0.2 RotatingFileSink write/rotation failure recovery keeps flush_inte
     }
     std::filesystem::permissions(dir, original_perms, std::filesystem::perm_options::replace, ec);
     std::filesystem::remove_all(dir, ec);
+}
+
+
+TEST_CASE("Step16B RotatingFileSink failed size rotation never writes through null FILE and retries",
+          "[rotating_sink][failure][step16b]")
+{
+#ifdef INK_LOG_ROTATING_TEST_HOOKS
+    RotatingHookGuard hook_guard;
+    std::error_code ec;
+    const auto dir = ink_log_test::unique_temp_dir("rot_size_failure");
+    const auto base = dir / "app.log";
+
+    RotatingFileSink::Config cfg;
+    cfg.max_file_size = 20;
+    cfg.max_backup_files = 3;
+    cfg.flush_interval = std::chrono::milliseconds(0);
+    RotatingFileSink sink {base, cfg};
+    const auto first = make_rotating_msg("first");
+    const auto second = make_rotating_msg("second");
+    const auto short_msg = make_rotating_msg("x");
+    REQUIRE(first.total_len == 12);
+    REQUIRE(second.total_len == 13);
+    REQUIRE(short_msg.total_len == 8);
+
+    sink.write(first, nullptr);
+    REQUIRE(read_all_bytes(sink.current_file_path()) == "INFO: first\n");
+
+    // Failure on opening the rotation target: second message must not reach
+    // any stream and must throw LogError while current stream is null.
+    ink_log_rotating_test_hook::fail_next_open_once();
+    REQUIRE_THROWS_AS(sink.write(second, nullptr), LogError);
+
+    REQUIRE(count_lines_containing(dir, "app", "INFO: first") == 1);
+    REQUIRE(count_lines_containing(dir, "app", "INFO: second") == 0);
+    sink.flush(nullptr);
+    sink.sync(nullptr);
+
+    // Sustained failure: retry must report error again without re-running backup
+    // rotation, creating/overwriting files, or changing existing contents.
+    const auto before_retry = snapshot_prefixed_files(dir, "app");
+    ink_log_rotating_test_hook::fail_next_open_once();
+    REQUIRE_THROWS_AS(sink.write(second, nullptr), LogError);
+    require_same_file_snapshot(before_retry, snapshot_prefixed_files(dir, "app"));
+    REQUIRE(count_lines_containing(dir, "app", "INFO: first") == 1);
+    REQUIRE(count_lines_containing(dir, "app", "INFO: second") == 0);
+    sink.flush(nullptr);
+    sink.sync(nullptr);
+
+    // 12 + 8 == 20 does not satisfy the original `written + len > max` branch;
+    // the pending reopen must reopen the rotation target before writing once.
+    ink_log_rotating_test_hook::clear();
+    sink.write(short_msg, nullptr);
+    const auto recovered_path = sink.current_file_path();
+    REQUIRE(read_all_bytes(recovered_path) == "INFO: x\n");
+    REQUIRE(count_lines_containing(dir, "app", "INFO: first") == 1);
+    REQUIRE(count_lines_containing(dir, "app", "INFO: second") == 0);
+    REQUIRE(count_lines_containing(dir, "app", "INFO: x") == 1);
+    sink.flush(nullptr);
+    sink.sync(nullptr);
+
+    std::filesystem::remove_all(dir, ec);
+#else
+    SUCCEED("RotatingFileSink deterministic open-failure hook is disabled");
+#endif
+}
+
+TEST_CASE("Step16B RotatingFileSink date rotation failure with max_file_size=0 retries safely",
+          "[rotating_sink][failure][date][step16b]")
+{
+#ifdef INK_LOG_ROTATING_TEST_HOOKS
+    RotatingHookGuard hook_guard;
+    std::error_code ec;
+    const auto dir = ink_log_test::unique_temp_dir("rot_date_failure");
+    const auto base = dir / "app.log";
+    const auto day1 = utc_noon_2024(1, 1);
+    const auto day2 = utc_noon_2024(1, 2);
+
+    RotatingFileSink::Config cfg;
+    cfg.max_file_size = 0;
+    cfg.max_backup_files = 3;
+    cfg.flush_interval = std::chrono::milliseconds(0);
+
+    ink_log_rotating_test_hook::set_now_override(day1);
+    RotatingFileSink sink {base, cfg};
+    const auto first = make_rotating_msg("first");
+    const auto second = make_rotating_msg("second");
+    const auto short_msg = make_rotating_msg("x");
+    sink.write(first, nullptr);
+    REQUIRE(read_all_bytes(sink.current_file_path()) == "INFO: first\n");
+
+    // New local day triggers date rotation; open failure must throw and leave
+    // no null-stream write. flush/sync stay safe while pending.
+    ink_log_rotating_test_hook::set_now_override(day2);
+    ink_log_rotating_test_hook::fail_next_open_once();
+    REQUIRE_THROWS_AS(sink.write(second, nullptr), LogError);
+    REQUIRE(count_lines_containing(dir, "app", "INFO: first") == 1);
+    REQUIRE(count_lines_containing(dir, "app", "INFO: second") == 0);
+    sink.flush(nullptr);
+    sink.sync(nullptr);
+
+    // Repeated failure on the same pending date target must not migrate again.
+    const auto before_retry = snapshot_prefixed_files(dir, "app");
+    ink_log_rotating_test_hook::fail_next_open_once();
+    REQUIRE_THROWS_AS(sink.write(second, nullptr), LogError);
+    require_same_file_snapshot(before_retry, snapshot_prefixed_files(dir, "app"));
+    REQUIRE(count_lines_containing(dir, "app", "INFO: first") == 1);
+    REQUIRE(count_lines_containing(dir, "app", "INFO: second") == 0);
+    sink.flush(nullptr);
+    sink.sync(nullptr);
+
+    ink_log_rotating_test_hook::clear();
+    sink.write(short_msg, nullptr);
+    REQUIRE(read_all_bytes(sink.current_file_path()) == "INFO: x\n");
+    REQUIRE(count_lines_containing(dir, "app", "INFO: first") == 1);
+    REQUIRE(count_lines_containing(dir, "app", "INFO: second") == 0);
+    REQUIRE(count_lines_containing(dir, "app", "INFO: x") == 1);
+    sink.flush(nullptr);
+    sink.sync(nullptr);
+
+    std::filesystem::remove_all(dir, ec);
+#else
+    SUCCEED("RotatingFileSink deterministic open-failure hook is disabled");
+#endif
 }
