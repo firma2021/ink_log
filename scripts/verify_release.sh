@@ -6,7 +6,7 @@
 #   INK_LOG_BUILD_ROOT=/path/to/build scripts/verify_release.sh   # 可选，覆盖默认 build/step11-release-check
 #
 # 覆盖：0.2.0 版本、A2/D1 默认宏与回滚宏构建、单个文件重新生成与 cmp、正式预处理测试钩子检查、
-# Release/Debug/ASan+UBSan/TSan 全量 CTest（45 个测试）、示例构建与运行、模块化头编译、
+# Release/Debug/ASan+UBSan/TSan 全量 CTest（46 个测试，含新增 45_posix_time_backend_test）、示例构建与运行、模块化头编译、
 # flush_interval=0 语义测试、公开 API 安装/导出探针、find_package 消费者与版本探针、
 # 测试 39 enabled/disabled + 40/42/43 各 50 轮（含回滚目标）、17_pipeline_test 100 轮。
 # 说明：17_pipeline_test 使用 on_backend_thread_start 测试钩子统计后端线程，
@@ -18,12 +18,18 @@ PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_ROOT="${INK_LOG_BUILD_ROOT:-${PROJECT_ROOT}/build/step11-release-check}"
 LOG_DIR="${BUILD_ROOT}/logs"
 CXX_BIN="${CXX:-c++}"
+CC_BIN="${CC:-${CXX_BIN}}"
+CXX_FLAGS="${INK_LOG_CI_CXX_FLAGS:-${INK_LOG_VERIFY_CXX_FLAGS:-}}"
 PYTHON_BIN="${PYTHON:-python3}"
 JOBS="${INK_LOG_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)}"
 EXPECTED_VERSION="0.2.0"
 CMAKE_GENERATOR_ARGS=()
 if command -v ninja >/dev/null 2>&1; then
     CMAKE_GENERATOR_ARGS=(-G Ninja)
+fi
+CMAKE_FLAG_ARGS=()
+if [[ -n "${CXX_FLAGS}" ]]; then
+    CMAKE_FLAG_ARGS=("-DCMAKE_CXX_FLAGS=${CXX_FLAGS}")
 fi
 CATCH2_VERSION="3.8.1"
 CATCH2_SOURCE="${INK_LOG_CATCH2_SOURCE_DIR:-${BUILD_ROOT}/catch2-src}"
@@ -39,13 +45,27 @@ fail() { printf '[release-check] FAILED: %s\n' "$*" >&2; exit 1; }
 configure() {
     local build_dir="$1"
     shift
-    cmake -S "${PROJECT_ROOT}" -B "${build_dir}" ${CMAKE_GENERATOR_ARGS[@]+"${CMAKE_GENERATOR_ARGS[@]}"} "$@"
+    CC="${CC_BIN}" CXX="${CXX_BIN}" cmake -S "${PROJECT_ROOT}" -B "${build_dir}" \
+        ${CMAKE_GENERATOR_ARGS[@]+"${CMAKE_GENERATOR_ARGS[@]}"} \
+        ${CMAKE_FLAG_ARGS[@]+"${CMAKE_FLAG_ARGS[@]}"} "$@"
 }
 
 build() {
     local build_dir="$1"
     shift
     cmake --build "${build_dir}" --parallel "${JOBS}" "$@"
+}
+
+is_multi_config() {
+    local dir="$1"
+    local cache="${dir}/CMakeCache.txt"
+    if [[ ! -f "${cache}" ]]; then return 1; fi
+    tr -d '\r' < "${cache}" | grep -Eq '^CMAKE_CONFIGURATION_TYPES:[^=]*=.+'
+}
+
+extract_time_backend() {
+    local log_file="$1"
+    sed -n 's/^.*TIME_BACKEND=\([^ ]*\).*/\1/p' "${log_file}" | head -1
 }
 
 run_ctest() {
@@ -57,6 +77,7 @@ run_ctest() {
 log "project root: ${PROJECT_ROOT}"
 log "build root:   ${BUILD_ROOT}"
 log "compiler:     $(${CXX_BIN} --version | head -1)"
+log "cxx flags:    ${CXX_FLAGS:-<none>}"
 log "version:      ${EXPECTED_VERSION}"
 grep -q "VERSION ${EXPECTED_VERSION}" "${PROJECT_ROOT}/CMakeLists.txt" \
     || fail "CMakeLists.txt does not declare VERSION ${EXPECTED_VERSION}"
@@ -77,7 +98,7 @@ cat "${LOG_DIR}/log_sha256.txt" "${LOG_DIR}/log_size.txt"
 # ── 1.05 独立原生 SPSC 映射探针（不依赖 chrono tzdb/std::format/Catch2）──
 log "running native SPSC mapping probe before Catch2/capability/configure"
 if ! CXX="${CXX_BIN}" PYTHON="${PYTHON_BIN}" \
-    INK_LOG_MAPPING_PROBE_CXX_FLAGS="${INK_LOG_CI_CXX_FLAGS:-}" \
+    INK_LOG_MAPPING_PROBE_CXX_FLAGS="${CXX_FLAGS}" \
     INK_LOG_MAPPING_PROBE_BUILD_ROOT="${BUILD_ROOT}/mapping-probe" \
     "${PROJECT_ROOT}/scripts/mapping_probe.sh" > "${LOG_DIR}/mapping_probe.log" 2>&1; then
     cat "${LOG_DIR}/mapping_probe.log" >&2 || true
@@ -97,16 +118,19 @@ cat "${LOG_DIR}/prepare_catch2.log"
 # ── 1.2 能力探针（同一工具链/标志，在项目配置/构建之前）───────────────
 log "checking toolchain/stdlib capability before configure"
 set +e
-CXX="${CXX_BIN}" PYTHON="${PYTHON_BIN}" \
-    INK_LOG_CAPABILITY_CXX_FLAGS="${INK_LOG_CI_CXX_FLAGS:-}" \
-    INK_LOG_CAPABILITY_BUILD_ROOT="${BUILD_ROOT}/capability" \
+CXX="${CXX_BIN}" CC="${CC_BIN}" PYTHON="${PYTHON_BIN}" \
+    INK_LOG_CAPABILITY_CXX_FLAGS="${CXX_FLAGS}" \
+    INK_LOG_CAPABILITY_BUILD_ROOT="${LOG_DIR}/capability" \
     "${PROJECT_ROOT}/scripts/capability_probe.sh" > "${LOG_DIR}/capability_probe.log" 2>&1
 CAPABILITY_RC=$?
 set -e
 cat "${LOG_DIR}/capability_probe.log"
 if [[ ${CAPABILITY_RC} -ne 0 ]]; then
-    fail "toolchain/stdlib capability unsupported (code=${CAPABILITY_RC}); see ${LOG_DIR}/capability_probe.log"
+    fail "required toolchain/stdlib/time capability failed (code=${CAPABILITY_RC}; stage logs in ${LOG_DIR}/capability/probe/logs)"
 fi
+TIME_BACKEND="$(extract_time_backend "${LOG_DIR}/capability_probe.log")"
+[[ -n "${TIME_BACKEND}" ]] || fail "capability probe did not report TIME_BACKEND"
+log "time backend: ${TIME_BACKEND}"
 
 # ── 2. 正式预处理结果：测试钩子符号必须为 0 ────────────────────────────
 log "checking production preprocessed header has no test hook symbols"
@@ -125,6 +149,7 @@ HOOK_NAMES=(
     before_idle_wake_load
     ink_log_mapping_test_hook
     ink_log_rotating_test_hook
+    ink_log_time_test_hook
 )
 : > "${LOG_DIR}/hook_check.txt"
 for symbol in "${HOOK_NAMES[@]}"; do
@@ -202,7 +227,7 @@ run_ctest "${DBG_DIR}" "${LOG_DIR}/ctest_debug.log"
 log "configuring/building/testing ASan+UBSan"
 configure "${ASAN_DIR}" -DCMAKE_BUILD_TYPE=RelWithDebInfo \
     -DINK_LOG_BUILD_TEST=ON -DINK_LOG_BUILD_EXAMPLES=OFF -DINK_LOG_BUILD_BENCH=OFF \
-    -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all -g" \
+    -DCMAKE_CXX_FLAGS="${CXX_FLAGS:+${CXX_FLAGS} }-fsanitize=address,undefined -fno-sanitize-recover=all -g" \
     ${CATCH2_ARGS[@]+"${CATCH2_ARGS[@]}"}
 build "${ASAN_DIR}"
 ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
@@ -211,7 +236,7 @@ ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
 log "configuring/building/testing TSan (full suite, 17_pipeline_test included)"
 configure "${TSAN_DIR}" -DCMAKE_BUILD_TYPE=RelWithDebInfo \
     -DINK_LOG_BUILD_TEST=ON -DINK_LOG_BUILD_EXAMPLES=OFF -DINK_LOG_BUILD_BENCH=OFF \
-    -DCMAKE_CXX_FLAGS="-fsanitize=thread -g" \
+    -DCMAKE_CXX_FLAGS="${CXX_FLAGS:+${CXX_FLAGS} }-fsanitize=thread -g" \
     ${CATCH2_ARGS[@]+"${CATCH2_ARGS[@]}"}
 build "${TSAN_DIR}"
 TSAN_OPTIONS=halt_on_error=1 ctest --test-dir "${TSAN_DIR}" --output-on-failure --no-tests=error \
@@ -227,15 +252,24 @@ for ex in 13_public_sync 14_public_async 15_runtime_multi_logger 16_multi_sink \
           17_json_event_sink 18_manual_pump 19_flush_sync_stop 20_public_api_probe \
           21_rotating_flush_interval 22_platform_probe; do
     "${EXAMPLES_DIR}/examples/${ex}" > "${LOG_DIR}/example_${ex}.log" 2>&1
+    if [[ "${ex}" == "22_platform_probe" ]]; then
+        grep -q 'PLATFORM_PROBE_OK' "${LOG_DIR}/example_${ex}.log" \
+            || fail "example 22 did not report PLATFORM_PROBE_OK"
+        grep -q "PROBE_INFO time_backend=${TIME_BACKEND}" "${LOG_DIR}/example_${ex}.log" \
+            || fail "example 22 time backend mismatch: expected ${TIME_BACKEND}"
+    fi
     log "example ok: ${ex}"
 done
 
 # ── 4.1 平台探针（公开/旧 API、Sink 组合、回滚宏、模块化头） ──────────
 log "running cross-platform probes"
-CXX="${CXX_BIN}" PYTHON="${PYTHON_BIN}" \
-    INK_LOG_PLATFORM_BUILD_ROOT="${BUILD_ROOT}/platform-probe" \
+CXX="${CXX_BIN}" CC="${CC_BIN}" PYTHON="${PYTHON_BIN}" \
+    INK_LOG_PLATFORM_CXX_FLAGS="${CXX_FLAGS}" \
+    INK_LOG_PLATFORM_BUILD_ROOT="${LOG_DIR}/platform-probe" \
     "${PROJECT_ROOT}/scripts/platform_probe.sh" > "${LOG_DIR}/platform_probe_script.log" 2>&1 \
     || fail "platform_probe.sh failed; inspect ${LOG_DIR}/platform_probe_script.log"
+grep -q "TIME_BACKEND=${TIME_BACKEND}" "${LOG_DIR}/platform_probe_script.log" \
+    || fail "platform_probe.sh time backend mismatch: expected ${TIME_BACKEND}"
 tail -5 "${LOG_DIR}/platform_probe_script.log"
 
 # ── 5. 模块化头编译 ──────────────────────────────────────────────────
@@ -327,16 +361,37 @@ if(NOT ink_log_VERSION VERSION_EQUAL 0.2.0)
     message(FATAL_ERROR "unexpected ink_log version: ${ink_log_VERSION}")
 endif()
 message(STATUS "ink_log consumer version=${ink_log_VERSION}")
-add_executable(consumer 20_public_api_probe.cpp)
+add_executable(consumer 22_platform_probe.cpp)
 target_link_libraries(consumer PRIVATE ink_log::ink_log)
 CMAKE
-cp "${PROJECT_ROOT}/examples/20_public_api_probe.cpp" "${CONSUMER_SRC}/20_public_api_probe.cpp"
-cmake -S "${CONSUMER_SRC}" -B "${CONSUMER_BUILD}" ${CMAKE_GENERATOR_ARGS[@]+"${CMAKE_GENERATOR_ARGS[@]}"} \
+cp "${PROJECT_ROOT}/examples/22_platform_probe.cpp" "${CONSUMER_SRC}/22_platform_probe.cpp"
+CC="${CC_BIN}" CXX="${CXX_BIN}" cmake -S "${CONSUMER_SRC}" -B "${CONSUMER_BUILD}" \
+    ${CMAKE_GENERATOR_ARGS[@]+"${CMAKE_GENERATOR_ARGS[@]}"} \
+    ${CMAKE_FLAG_ARGS[@]+"${CMAKE_FLAG_ARGS[@]}"} \
+    -DCMAKE_CXX_STANDARD=23 -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
     -DCMAKE_PREFIX_PATH="${STAGE_DIR}" > "${LOG_DIR}/consumer_configure.log" 2>&1
-cmake --build "${CONSUMER_BUILD}" --parallel "${JOBS}" > "${LOG_DIR}/consumer_build.log" 2>&1
-"${CONSUMER_BUILD}/consumer" > "${LOG_DIR}/consumer_run.log" 2>&1
 grep -q "ink_log consumer version=${EXPECTED_VERSION}" "${LOG_DIR}/consumer_configure.log" \
     || fail "consumer version probe did not report ${EXPECTED_VERSION}"
+if is_multi_config "${CONSUMER_BUILD}"; then
+    cmake --build "${CONSUMER_BUILD}" --parallel "${JOBS}" --config Release \
+        > "${LOG_DIR}/consumer_build.log" 2>&1
+    CONSUMER_EXE="${CONSUMER_BUILD}/Release/consumer"
+else
+    cmake --build "${CONSUMER_BUILD}" --parallel "${JOBS}" \
+        > "${LOG_DIR}/consumer_build.log" 2>&1
+    CONSUMER_EXE="${CONSUMER_BUILD}/consumer"
+fi
+test -x "${CONSUMER_EXE}" || fail "consumer executable missing: ${CONSUMER_EXE}"
+"${CONSUMER_EXE}" > "${LOG_DIR}/consumer_run.log" 2>&1
+grep -q 'PLATFORM_PROBE_OK' "${LOG_DIR}/consumer_run.log" \
+    || fail "consumer platform probe report missing"
+"${PYTHON_BIN}" "${PROJECT_ROOT}/scripts/check_consumer_build.py" \
+    --build-dir "${CONSUMER_BUILD}" --stage "${STAGE_DIR}" --config Release \
+    --run-log "${LOG_DIR}/consumer_run.log" --source 22_platform_probe.cpp \
+    --required-flags="${CXX_FLAGS}" --expected-backend "${TIME_BACKEND}" \
+    > "${LOG_DIR}/consumer_validate.log" 2>&1 \
+    || { cat "${LOG_DIR}/consumer_validate.log" >&2; fail "consumer build/run validation failed"; }
+cat "${LOG_DIR}/consumer_validate.log"
 log "find_package(ink_log 0.2 CONFIG REQUIRED) / ink_log::ink_log consumer/version probe ok"
 
 # ── 7. flush_interval 语义 + 关键测试 39 enabled/disabled、40/42/43 各 50 轮 ──

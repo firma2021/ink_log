@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
 # 独立于项目头之前的能力探针，使用与主构建相同工具链/标准/CMAKE_CXX_FLAGS。
-# 退出码: 0=OK, 20=缺工具链/编译器不可用, 21=缺标准库 <format>/std::format,
-#         22=缺 chrono tzdb API, 23=运行时缺时区数据, 24=标准库运行失败。
+# 退出码:
+#   0=OK
+#   20=工具链/编译器/配置错误（含非法编译参数、编译器初始化失败）
+#   21=缺少必需标准库特性（<format>/std::format 编译或基础 stdlib 头缺失）
+#   22=缺少必需时间接口（chrono tzdb 或 POSIX localtime_r 按编译期后端）
+#   23=时间/时区运行时转换失败（tzdata/local time 输出错误）
+#   24=基础程序或 std::format 运行时失败
+# 每个阶段使用独立 CMake 构建目录并保存编译诊断与运行输出到 logs/。
 set -euo pipefail
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_ROOT="${INK_LOG_CAPABILITY_BUILD_ROOT:-${PROJECT_ROOT}/build/capability-probe}"
@@ -20,13 +26,19 @@ mkdir -p "${BUILD_ROOT}"
 rm -rf "${BUILD_ROOT}/probe" "${BUILD_ROOT}/logs"
 mkdir -p "${BUILD_ROOT}/logs"
 log() { printf '[capability-probe] %s\n' "$*"; }
+
 if ! command -v "${CXX_BIN}" >/dev/null 2>&1; then
-    log "CAPABILITY_UNSUPPORTED missing-toolchain compiler=${CXX_BIN} (code=20)"
+    log "CAPABILITY_FAILURE category=toolchain status=missing-toolchain compiler=${CXX_BIN} (code=20)"
+    exit 20
+fi
+if ! command -v cmake >/dev/null 2>&1; then
+    log "CAPABILITY_FAILURE category=toolchain status=missing-cmake (code=20)"
     exit 20
 fi
 COMPILER_VERSION="$(${CXX_BIN} --version 2>&1 | head -1 || true)"
 log "compiler: ${COMPILER_VERSION}"
-log "flags: ${CXX_FLAGS}"
+log "flags: ${CXX_FLAGS:-<none>}"
+
 set +e
 CC="${CC_BIN}" CXX="${CXX_BIN}" cmake -S "${PROJECT_ROOT}/scripts/capability_probe" \
     -B "${BUILD_ROOT}/probe" ${CMAKE_GEN_ARGS[@]+"${CMAKE_GEN_ARGS[@]}"} -DCMAKE_BUILD_TYPE=Release \
@@ -35,29 +47,50 @@ CC="${CC_BIN}" CXX="${CXX_BIN}" cmake -S "${PROJECT_ROOT}/scripts/capability_pro
 CONFIGURE_RC=$?
 set -e
 if [[ ${CONFIGURE_RC} -ne 0 || ! -f "${BUILD_ROOT}/probe/capability_result.txt" ]]; then
-    # 编译器可执行存在但标准库头/编译环境不可用（例如 libc++ 未安装）归为
-    # 标准库能力不足（21），与“缺工具链可执行”（20）区分。
-    if grep -q "is not able to compile a simple test program\|No such file or directory\|fatal error" "${BUILD_ROOT}/logs/configure.log"; then
-        log "CAPABILITY_UNSUPPORTED missing-stdlib-or-compiler-support ${CXX_BIN} (code=21)"
-        tail -40 "${BUILD_ROOT}/logs/configure.log" >&2 || true
+    if grep -Eiq 'unknown argument|unrecognized command-line option|unknown option|invalid (argument|option)|unsupported option|D8021|D9002' \
+        "${BUILD_ROOT}/logs/configure.log"; then
+        log "CAPABILITY_FAILURE category=toolchain status=invalid-compiler-flags compiler=${CXX_BIN} (code=20)"
+        tail -60 "${BUILD_ROOT}/logs/configure.log" >&2 || true
+        exit 20
+    fi
+    if grep -Eiq 'fatal error:.*(not found|no such file)|fatal error: .*file not found|cannot find -l|找不到 -l|没有那个文件或目录|library not found|stdlib\.h.*not found|linker command failed' \
+        "${BUILD_ROOT}/logs/configure.log"; then
+        log "CAPABILITY_MISSING_FEATURE category=missing-feature status=missing-stdlib-or-compiler-support compiler=${CXX_BIN} (code=21)"
+        tail -60 "${BUILD_ROOT}/logs/configure.log" >&2 || true
         exit 21
     fi
-    log "CAPABILITY_UNSUPPORTED compiler-initialization-failed ${CXX_BIN} (code=20)"
-    tail -40 "${BUILD_ROOT}/logs/configure.log" >&2 || true
+    log "CAPABILITY_FAILURE category=toolchain status=compiler-initialization-failed compiler=${CXX_BIN} (code=20)"
+    tail -80 "${BUILD_ROOT}/logs/configure.log" >&2 || true
     exit 20
 fi
+
 read -r CODE STATUS < "${BUILD_ROOT}/probe/capability_result.txt"
+BACKEND="$(tr -d '\r\n' < "${BUILD_ROOT}/probe/capability_backend.txt" 2>/dev/null || true)"
+if [[ -z "${BACKEND}" ]]; then BACKEND="unknown"; fi
+log "TIME_BACKEND=${BACKEND}"
+
 if [[ "${CODE}" == "0" ]]; then
-    log "CAPABILITY_OK ${STATUS}"
-    grep -h "zone=\|offset=\|zoned_time_ok\|42:7" "${BUILD_ROOT}/probe"/*_build/CMakeFiles/*.dir/* 2>/dev/null || true
+    grep -h -E 'TIME_BACKEND=|LOCALTIME_OK|zone=|zoned_time_ok|offset=' \
+        "${BUILD_ROOT}/probe/logs"/*.log 2>/dev/null || true
+    if [[ -f "${BUILD_ROOT}/probe/info_chrono_tzdb_status.txt" ]]; then
+        cat "${BUILD_ROOT}/probe/info_chrono_tzdb_status.txt"
+    fi
+    log "stage_logs: ${BUILD_ROOT}/probe/logs"
+    log "CAPABILITY_OK status=${STATUS} time_backend=${BACKEND} (code=0)"
     exit 0
 fi
-log "CAPABILITY_UNSUPPORTED ${STATUS} (code=${CODE})"
-for f in "${BUILD_ROOT}/probe"/*_fail.txt; do
+
+case "${CODE}" in
+    20) CATEGORY=toolchain ;;
+    21|22) CATEGORY=missing-feature ;;
+    23|24) CATEGORY=runtime ;;
+    *) CATEGORY=unknown ;;
+esac
+log "CAPABILITY_FAILURE category=${CATEGORY} status=${STATUS} time_backend=${BACKEND} (code=${CODE})"
+for f in "${BUILD_ROOT}/probe/logs"/*.log; do
     if [[ -f "$f" ]]; then
         echo "--- $(basename "$f") ---" >&2
-        head -30 "$f" >&2 || true
+        cat "$f" >&2 || true
     fi
 done
-tail -20 "${BUILD_ROOT}/logs/configure.log" >&2 || true
 exit "${CODE}"

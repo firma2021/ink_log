@@ -44,37 +44,42 @@ run_compile() {
 log "build root: ${BUILD_ROOT}"
 log "single header: $(wc -c < "${PROJECT_ROOT}/log.hpp") bytes"
 
-# 能力探针必须在任何项目头编译之前执行：区分缺工具链(20)/缺标准库 format(21)/
-# 缺 chrono tzdb API(22)/运行时缺 tzdata(23)/标准库运行失败(24)；项目编译失败另见下方。
+# 映射探针保持前置（直接编译 src/memory.hpp，不依赖 chrono/std::format）。
+# 随后能力探针在任何项目公开头编译之前执行：先基础程序、std::format，再编译/运行
+# 实际选用的时间接口；区分工具链(20)/缺特性(21/22)/运行时(23/24)，项目错误另见下方。
+if [[ "${CAPABILITY_ONLY}" == "0" ]]; then
+    log "running native SPSC mapping probe (before capability/project headers)"
+    if ! CXX="${CXX_BIN}" CC="${CC:-${CXX_BIN}}" \
+        INK_LOG_MAPPING_PROBE_CXX_FLAGS="${CXX_FLAGS}" \
+        INK_LOG_MAPPING_PROBE_BUILD_ROOT="${BUILD_ROOT}/mapping-probe" \
+        "${PROJECT_ROOT}/scripts/mapping_probe.sh" > "${LOG_DIR}/mapping_probe.log" 2>&1; then
+        log "MAPPING_PROBE_FAILURE (native mapping layer; not chrono/std::format)"
+        cat "${LOG_DIR}/mapping_probe.log" >&2 || true
+        exit 1
+    fi
+    tail -8 "${LOG_DIR}/mapping_probe.log"
+    log "mapping probe ok"
+fi
+
 set +e
 CXX="${CXX_BIN}" CC="${CC:-${CXX_BIN}}" \
     INK_LOG_CAPABILITY_CXX_FLAGS="${CXX_FLAGS}" \
-    INK_LOG_CAPABILITY_BUILD_ROOT="${BUILD_ROOT}/capability" \
+    INK_LOG_CAPABILITY_BUILD_ROOT="${LOG_DIR}/capability" \
     "${PROJECT_ROOT}/scripts/capability_probe.sh" > "${LOG_DIR}/capability_probe.log" 2>&1
 CAPABILITY_RC=$?
 set -e
 cat "${LOG_DIR}/capability_probe.log"
 if [[ ${CAPABILITY_RC} -ne 0 ]]; then
-    log "CAPABILITY_RESULT=unsupported code=${CAPABILITY_RC} (not a project compile failure)"
+    log "CAPABILITY_GATE_FAILURE code=${CAPABILITY_RC} (mandatory matrix: fail; stage logs in ${LOG_DIR}/capability/probe/logs)"
     exit "${CAPABILITY_RC}"
 fi
-log "CAPABILITY_RESULT=ok code=0"
+TIME_BACKEND="$(sed -n 's/^.*TIME_BACKEND=\([^ ]*\).*/\1/p' "${LOG_DIR}/capability_probe.log" | head -1)"
+[[ -n "${TIME_BACKEND}" ]] || { log "CAPABILITY_GATE_FAILURE missing TIME_BACKEND"; exit 24; }
+log "CAPABILITY_RESULT=ok code=0 time_backend=${TIME_BACKEND}"
 if [[ "${CAPABILITY_ONLY}" == "1" ]]; then
     log "capability-only probe ok"
     exit 0
 fi
-
-log "running native SPSC mapping probe"
-if ! CXX="${CXX_BIN}" CC="${CC:-${CXX_BIN}}" \
-    INK_LOG_MAPPING_PROBE_CXX_FLAGS="${CXX_FLAGS}" \
-    INK_LOG_MAPPING_PROBE_BUILD_ROOT="${BUILD_ROOT}/mapping-probe" \
-    "${PROJECT_ROOT}/scripts/mapping_probe.sh" > "${LOG_DIR}/mapping_probe.log" 2>&1; then
-    log "MAPPING_PROBE_FAILURE (native mapping layer; not chrono/std::format)"
-    cat "${LOG_DIR}/mapping_probe.log" >&2 || true
-    exit 1
-fi
-tail -8 "${LOG_DIR}/mapping_probe.log"
-log "mapping probe ok"
 
 cat > "${BUILD_ROOT}/include_only.cpp" <<'CPP'
 #include <ink_log/log.hpp>
@@ -86,13 +91,17 @@ log "include-only probe ok"
 # 完整公开/旧 API/各 Sink 探针（默认宏状态）
 run_compile platform_probe "${PROJECT_ROOT}/examples/22_platform_probe.cpp" -I"${INCLUDE_DIR}"
 grep -q 'PLATFORM_PROBE_OK' "${LOG_DIR}/platform_probe_run.log"
-log "platform probe default macros ok"
+grep -q "PROBE_INFO time_backend=${TIME_BACKEND}" "${LOG_DIR}/platform_probe_run.log" \
+    || { log "PROJECT_RUN_FAILURE target=platform_probe reason=time_backend_mismatch expected=${TIME_BACKEND}"; exit 1; }
+log "platform probe default macros ok (time_backend=${TIME_BACKEND})"
 
 # 三个回滚宏分别编译/运行
 for macro in INK_LOG_ENABLE_UNIVERSAL_PUBLIC_BRIDGE INK_LOG_ENABLE_TLS_MRU_FASTPATH INK_LOG_ENABLE_LEGACY_RAW_SKIP; do
     run_compile "platform_probe_${macro}=0" "${PROJECT_ROOT}/examples/22_platform_probe.cpp" \
         -I"${INCLUDE_DIR}" "-D${macro}=0"
     grep -q 'PLATFORM_PROBE_OK' "${LOG_DIR}/platform_probe_${macro}=0_run.log"
+    grep -q "PROBE_INFO time_backend=${TIME_BACKEND}" "${LOG_DIR}/platform_probe_${macro}=0_run.log" \
+        || { log "PROJECT_RUN_FAILURE target=platform_probe_${macro}=0 reason=time_backend_mismatch expected=${TIME_BACKEND}"; exit 1; }
     log "rollback probe ok: ${macro}=0"
 done
 

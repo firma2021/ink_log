@@ -54,8 +54,9 @@ configure() {
 }
 build_logged() {
     local dir="$1" name="$2"
+    shift 2
     local build_log="${BUILD_ROOT}/logs/build_${name}.log"
-    if ! cmake --build "${dir}" --parallel "${JOBS}" > "${build_log}" 2>&1; then
+    if ! cmake --build "${dir}" --parallel "${JOBS}" "$@" > "${build_log}" 2>&1; then
         log "BUILD_FAILURE name=${name} dir=${dir}"
         grep -n -m1 -A8 -B3 -E 'error:|error [A-Z]|FAILED:|fatal error' "${build_log}" >&2 || true
         tail -40 "${build_log}" >&2 || true
@@ -109,6 +110,7 @@ check_ctest_targets() {
     "42_step11_runtime_optimizations_test"
     "43_d1_tls_mru_test"
     "44_mapping_failure_test"
+    "45_posix_time_backend_test"
     "39_raw_only_skip_disabled_test"
     "39_raw_only_skip_universal_disabled_test"
     "42_step11_universal_bridge_disabled_test"
@@ -134,12 +136,24 @@ run_examples() {
         if [[ "${ex}" == "22_platform_probe" ]]; then
             grep -q 'PLATFORM_PROBE_OK' "${BUILD_ROOT}/logs/example_${name}_${ex}.log" \
                 || fail "platform probe did not report PLATFORM_PROBE_OK (${name})"
+            if [[ -n "${TIME_BACKEND:-}" ]]; then
+                grep -q "PROBE_INFO time_backend=${TIME_BACKEND}" \
+                    "${BUILD_ROOT}/logs/example_${name}_${ex}.log" \
+                    || fail "platform probe time backend mismatch (${name}): expected ${TIME_BACKEND}"
+            fi
         fi
     done
     log "examples 13-22 ok (${name})"
 }
+is_multi_config() {
+    local dir="$1"
+    local cache="${dir}/CMakeCache.txt"
+    if [[ ! -f "${cache}" ]]; then return 1; fi
+    tr -d '\r' < "${cache}" | grep -Eq '^CMAKE_CONFIGURATION_TYPES:[^=]*=.+'
+}
+
 install_and_consumer() {
-    local dir="$1" name="$2"
+    local dir="$1" name="$2" config="$3"
     local stage="${BUILD_ROOT}/stage_${name}"
     cmake --install "${dir}" --prefix "${stage}" > "${BUILD_ROOT}/logs/install_${name}.log" 2>&1 \
         || fail "install failed (${name})"
@@ -167,6 +181,7 @@ CMAKE
     cp "${PROJECT_ROOT}/examples/22_platform_probe.cpp" "${consumer_src}/22_platform_probe.cpp"
     if ! CC="${CC_BIN}" CXX="${CXX_BIN}" cmake -S "${consumer_src}" -B "${consumer_build}" \
         ${CMAKE_GEN_ARGS[@]+"${CMAKE_GEN_ARGS[@]}"} -DCMAKE_CXX_STANDARD=23 -DCMAKE_PREFIX_PATH="${stage}" \
+        -DCMAKE_BUILD_TYPE="${config}" -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
         -DCMAKE_DISABLE_FIND_PACKAGE_Catch2=TRUE -DINK_LOG_FETCH_CATCH2=OFF \
         ${CMAKE_FLAG_ARGS[@]+"${CMAKE_FLAG_ARGS[@]}"} > "${BUILD_ROOT}/logs/consumer_configure_${name}.log" 2>&1; then
         cat "${BUILD_ROOT}/logs/consumer_configure_${name}.log" >&2 || true
@@ -174,12 +189,37 @@ CMAKE
     fi
     grep -q "ink_log consumer version=0.2.0" "${BUILD_ROOT}/logs/consumer_configure_${name}.log" \
         || fail "consumer version probe failed (${name})"
-    build_logged "${consumer_build}" "consumer_${name}"
-    "${consumer_build}/consumer${EXE_SUFFIX}" > "${BUILD_ROOT}/logs/consumer_run_${name}.log" 2>&1 \
+    local consumer_exe
+    if is_multi_config "${consumer_build}"; then
+        build_logged "${consumer_build}" "consumer_${name}" --config "${config}"
+        consumer_exe="${consumer_build}/${config}/consumer${EXE_SUFFIX}"
+    else
+        build_logged "${consumer_build}" "consumer_${name}"
+        consumer_exe="${consumer_build}/consumer${EXE_SUFFIX}"
+    fi
+    test -x "${consumer_exe}" || fail "consumer executable missing (${name}): ${consumer_exe}"
+    "${consumer_exe}" > "${BUILD_ROOT}/logs/consumer_run_${name}.log" 2>&1 \
         || fail "consumer run failed (${name})"
     grep -q 'PLATFORM_PROBE_OK' "${BUILD_ROOT}/logs/consumer_run_${name}.log" \
         || fail "consumer platform probe report missing (${name})"
-    log "installed header/consumer ok (${name})"
+    if [[ -n "${TIME_BACKEND:-}" ]]; then
+        "$PYTHON_BIN" "${PROJECT_ROOT}/scripts/check_consumer_build.py" \
+            --build-dir "${consumer_build}" --stage "${stage}" --config "${config}" \
+            --run-log "${BUILD_ROOT}/logs/consumer_run_${name}.log" \
+            --source 22_platform_probe.cpp --required-flags="${CXX_FLAGS}" \
+            --expected-backend "${TIME_BACKEND}" \
+            > "${BUILD_ROOT}/logs/consumer_validate_${name}.log" 2>&1 \
+            || { cat "${BUILD_ROOT}/logs/consumer_validate_${name}.log" >&2; fail "consumer build/run validation failed (${name})"; }
+    else
+        "$PYTHON_BIN" "${PROJECT_ROOT}/scripts/check_consumer_build.py" \
+            --build-dir "${consumer_build}" --stage "${stage}" --config "${config}" \
+            --run-log "${BUILD_ROOT}/logs/consumer_run_${name}.log" \
+            --source 22_platform_probe.cpp --required-flags="${CXX_FLAGS}" \
+            > "${BUILD_ROOT}/logs/consumer_validate_${name}.log" 2>&1 \
+            || { cat "${BUILD_ROOT}/logs/consumer_validate_${name}.log" >&2; fail "consumer build/run validation failed (${name})"; }
+    fi
+    cat "${BUILD_ROOT}/logs/consumer_validate_${name}.log"
+    log "installed header/consumer ok (${name}) config=${config}"
 }
 check_library_only_without_catch2() {
     local dir="${BUILD_ROOT}/library_off"
@@ -199,7 +239,7 @@ check_library_only_without_catch2() {
     "${dir}/examples/22_platform_probe${EXE_SUFFIX}" > "${BUILD_ROOT}/logs/example_library_off_22.log" 2>&1 \
         || fail "library-only example 22 failed"
     grep -q 'PLATFORM_PROBE_OK' "${BUILD_ROOT}/logs/example_library_off_22.log"
-    install_and_consumer "${dir}" "library_off"
+    install_and_consumer "${dir}" "library_off" "Release"
 }
 
 cd "${PROJECT_ROOT}"
@@ -247,15 +287,18 @@ fi
 log "checking toolchain/stdlib capability before configure"
 set +e
 CC="${CC_BIN}" CXX="${CXX_BIN}" INK_LOG_CAPABILITY_CXX_FLAGS="${CXX_FLAGS}" \
-    INK_LOG_CAPABILITY_BUILD_ROOT="${BUILD_ROOT}/capability" \
+    INK_LOG_CAPABILITY_BUILD_ROOT="${BUILD_ROOT}/logs/capability" \
     "${PROJECT_ROOT}/scripts/capability_probe.sh" > "${BUILD_ROOT}/logs/capability_probe.log" 2>&1
 CAPABILITY_RC=$?
 set -e
 cat "${BUILD_ROOT}/logs/capability_probe.log"
 if [[ ${CAPABILITY_RC} -ne 0 ]]; then
-    log "CAPABILITY_UNSUPPORTED code=${CAPABILITY_RC} (not a project compile/test failure)"
-    exit "${CAPABILITY_RC}"
+    log "CAPABILITY_GATE_FAILURE code=${CAPABILITY_RC} (mandatory matrix: job fails; capability logs in ${BUILD_ROOT}/logs/capability/probe/logs)"
+    fail "required toolchain/stdlib/time capability check failed (code=${CAPABILITY_RC})"
 fi
+TIME_BACKEND="$(sed -n 's/^.*TIME_BACKEND=\([^ ]*\).*/\1/p' "${BUILD_ROOT}/logs/capability_probe.log" | head -1)"
+[[ -n "${TIME_BACKEND}" ]] || fail "capability probe did not report TIME_BACKEND"
+log "time_backend=${TIME_BACKEND}"
 
 # 4) Release / Debug：测试 ON，单配置生成器，构建/CTest/示例/安装/消费者
 for cfg in Release Debug; do
@@ -269,7 +312,7 @@ for cfg in Release Debug; do
     ctest --test-dir "${dir}" --output-on-failure --no-tests=error \
         | tee "${BUILD_ROOT}/logs/ctest_${cfg}.log"
     run_examples "${dir}" "test_${cfg}"
-    install_and_consumer "${dir}" "test_${cfg}"
+    install_and_consumer "${dir}" "test_${cfg}" "${cfg}"
 done
 
 # 5) 库-only（测试 OFF + 系统 Catch2 隔离）构建/安装/独立消费者
@@ -279,12 +322,14 @@ check_library_only_without_catch2
 if [[ "${OS:-}" != "Windows_NT" ]]; then
     log "running platform_probe.sh"
     if ! CXX="${CXX_BIN}" CC="${CC_BIN}" INK_LOG_PLATFORM_CXX_FLAGS="${CXX_FLAGS}" \
-        INK_LOG_PLATFORM_BUILD_ROOT="${BUILD_ROOT}/platform-probe" \
+        INK_LOG_PLATFORM_BUILD_ROOT="${BUILD_ROOT}/logs/platform-probe" \
         "${PROJECT_ROOT}/scripts/platform_probe.sh" \
         > "${BUILD_ROOT}/logs/platform_probe_script.log" 2>&1; then
         tail -60 "${BUILD_ROOT}/logs/platform_probe_script.log" >&2 || true
         fail "platform_probe.sh failed"
     fi
+    grep -q "TIME_BACKEND=${TIME_BACKEND}" "${BUILD_ROOT}/logs/platform_probe_script.log" \
+        || fail "platform_probe.sh time backend mismatch: expected ${TIME_BACKEND}"
     tail -5 "${BUILD_ROOT}/logs/platform_probe_script.log"
 fi
 
