@@ -27,7 +27,7 @@
 #ifdef _WIN32
     #include <fcntl.h>
     #include <io.h>
-#elif defined(__unix__)
+#elif defined(__unix__) || defined(__APPLE__)
     #include <unistd.h>
 #endif
 
@@ -342,7 +342,7 @@ std::string capture_stdout(const std::function<void()>& fn)
     }
     ::_close(fds[0]);
     return out;
-#elif defined(__unix__)
+#elif defined(__unix__) || defined(__APPLE__)
     int fds[2];
     REQUIRE(::pipe(fds) == 0);
     const int saved = ::dup(STDOUT_FILENO);

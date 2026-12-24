@@ -13,7 +13,7 @@
 #include <thread>
 #include <vector>
 
-#ifdef __unix__
+#if defined(__unix__) || defined(__APPLE__)
     #include <unistd.h>
 #endif
 
@@ -166,7 +166,7 @@ struct Step05LegacyLogger
     std::string received;
 };
 
-#ifdef __unix__
+#if defined(__unix__) || defined(__APPLE__)
 template <typename Fn>
 std::string capture_stdout(Fn&& fn)
 {
@@ -635,7 +635,7 @@ TEST_CASE("Sync flush_every counts writes and preserves all messages",
 // ConsoleSink 颜色与多行输出
 // ============================================================
 
-#ifdef __unix__
+#if defined(__unix__) || defined(__APPLE__)
 TEST_CASE("ConsoleSink color and multiline output unchanged after sync format path",
           "[sync][console][step05]")
 {
