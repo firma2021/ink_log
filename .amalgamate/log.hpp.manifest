@@ -5,7 +5,7 @@
   "/home/firma/Documents/my_cpp_projects/ink_log/src",
   "/home/firma/Documents/my_cpp_projects/ink_log"
  ],
- "output_mtime_ns": 1798107214759200106,
+ "output_mtime_ns": 1798107456960471820,
  "files": [
   {
    "path": "/home/firma/Documents/my_cpp_projects/ink_log/src/log.hpp",
@@ -94,8 +94,8 @@
   },
   {
    "path": "/home/firma/Documents/my_cpp_projects/ink_log/src/memory.hpp",
-   "mtime_ns": 1798052186846547253,
-   "size": 53181
+   "mtime_ns": 1798107430258518995,
+   "size": 55912
   },
   {
    "path": "/home/firma/Documents/my_cpp_projects/ink_log/src/signal.hpp",

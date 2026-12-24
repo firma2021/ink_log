@@ -11,6 +11,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <new>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -134,6 +135,27 @@ inline void release_resource() noexcept
     live_resources.fetch_sub(1, std::memory_order_relaxed);
     released_resources.fetch_add(1, std::memory_order_relaxed);
 }
+
+inline std::atomic<int> diagnostic_alloc_failure {0};
+
+inline void fail_next_diagnostic_alloc_once() noexcept
+{
+    diagnostic_alloc_failure.store(1, std::memory_order_relaxed);
+}
+
+inline void clear_diagnostic_alloc_failure() noexcept
+{
+    diagnostic_alloc_failure.store(0, std::memory_order_relaxed);
+}
+
+inline bool consume_diagnostic_alloc_failure() noexcept
+{
+    int expected = 1;
+    return diagnostic_alloc_failure.compare_exchange_strong(expected,
+                                                            0,
+                                                            std::memory_order_relaxed,
+                                                            std::memory_order_relaxed);
+}
 } // namespace ink_log_mapping_test_hook
     #define INK_LOG_MAPPING_TEST_FAIL(point) \
         ::ink_log_mapping_test_hook::should_fail(::ink_log_mapping_test_hook::FailurePoint::point)
@@ -141,11 +163,14 @@ inline void release_resource() noexcept
         ::ink_log_mapping_test_hook::granularity_override.load(std::memory_order_relaxed)
     #define INK_LOG_MAPPING_TEST_ACQUIRE() ::ink_log_mapping_test_hook::acquire_resource()
     #define INK_LOG_MAPPING_TEST_RELEASE() ::ink_log_mapping_test_hook::release_resource()
+    #define INK_LOG_MAPPING_TEST_DIAGNOSTIC_ALLOC() \
+        do { if (::ink_log_mapping_test_hook::consume_diagnostic_alloc_failure()) throw std::bad_alloc {}; } while (false)
 #else
     #define INK_LOG_MAPPING_TEST_FAIL(point) false
     #define INK_LOG_MAPPING_TEST_OVERRIDE() std::size_t {0}
     #define INK_LOG_MAPPING_TEST_ACQUIRE() ((void)0)
     #define INK_LOG_MAPPING_TEST_RELEASE() ((void)0)
+    #define INK_LOG_MAPPING_TEST_DIAGNOSTIC_ALLOC() ((void)0)
 #endif
 
 namespace ink_log_mapping_detail
@@ -154,6 +179,24 @@ inline constexpr bool is_power_of_two(std::size_t value) noexcept
 {
     return value != 0 && (value & (value - 1)) == 0;
 }
+
+template <typename Fn>
+class ScopeExit
+{
+public:
+    explicit ScopeExit(Fn&& fn) noexcept : fn_(std::move(fn)) {}
+    ~ScopeExit() noexcept
+    {
+        if (active_) { fn_(); }
+    }
+    ScopeExit(const ScopeExit&) = delete;
+    ScopeExit& operator=(const ScopeExit&) = delete;
+    void release() noexcept { active_ = false; }
+
+private:
+    Fn fn_;
+    bool active_ = true;
+};
 
 inline const char* platform_name() noexcept
 {
@@ -174,6 +217,7 @@ inline std::string format_error(const char* platform,
                                 std::size_t m,
                                 std::string_view detail)
 {
+    INK_LOG_MAPPING_TEST_DIAGNOSTIC_ALLOC();
     std::string text = "MirroredMemoryMapping[platform=";
     text += platform;
     text += " api=";
@@ -190,6 +234,7 @@ inline std::string format_error(const char* platform,
 
 inline std::string native_error(const char* label, int code)
 {
+    INK_LOG_MAPPING_TEST_DIAGNOSTIC_ALLOC();
     std::string text = std::string(label) + "=" + std::to_string(code);
     const auto message = std::error_code(code, std::generic_category()).message();
     if (!message.empty())
@@ -204,6 +249,7 @@ inline std::string native_error(const char* label, int code)
 #if defined(_WIN32)
 inline std::string native_error_win(DWORD code)
 {
+    INK_LOG_MAPPING_TEST_DIAGNOSTIC_ALLOC();
     std::string text = "winerror=" + std::to_string(static_cast<unsigned long>(code));
     const auto message = std::error_code(static_cast<int>(code), std::system_category()).message();
     if (!message.empty())
@@ -241,6 +287,7 @@ inline std::string native_error_win(DWORD code)
 #if defined(__APPLE__)
 inline std::string mach_error_detail(kern_return_t kr)
 {
+    INK_LOG_MAPPING_TEST_DIAGNOSTIC_ALLOC();
     const char* description = ::mach_error_string(static_cast<mach_error_t>(kr));
     std::string text = "kr=" + std::to_string(static_cast<long long>(kr));
     text += " (";
@@ -379,6 +426,7 @@ private:
                                           std::size_t m,
                                           std::string_view detail)
     {
+        INK_LOG_MAPPING_TEST_DIAGNOSTIC_ALLOC();
         throw std::runtime_error {
             ink_log_mapping_detail::format_error(layout.platform, api, q, m, detail)};
     }
@@ -389,6 +437,7 @@ private:
                                           std::size_t m,
                                           std::string_view detail)
     {
+        INK_LOG_MAPPING_TEST_DIAGNOSTIC_ALLOC();
         throw std::runtime_error {
             ink_log_mapping_detail::format_error(platform, api, q, m, detail)};
     }
@@ -399,6 +448,7 @@ private:
                                          std::size_t m,
                                          std::string_view detail)
     {
+        INK_LOG_MAPPING_TEST_DIAGNOSTIC_ALLOC();
         throw std::length_error {
             ink_log_mapping_detail::format_error(layout.platform, api, q, m, detail)};
     }
@@ -409,6 +459,7 @@ private:
                                          std::size_t m,
                                          std::string_view detail)
     {
+        INK_LOG_MAPPING_TEST_DIAGNOSTIC_ALLOC();
         throw std::length_error {
             ink_log_mapping_detail::format_error(platform, api, q, m, detail)};
     }
@@ -603,14 +654,17 @@ private:
         }
         INK_LOG_MAPPING_TEST_ACQUIRE();
 
-        auto close_fd = [&]() noexcept
-        {
-            if (fd >= 0)
+        // Bind fd ownership immediately; every failure / diagnostic allocation
+        // below unwinds through this guard instead of relying on manual cleanup.
+        ink_log_mapping_detail::ScopeExit fd_guard(
+            [&]() noexcept
             {
-                if (::close(fd) == 0) { INK_LOG_MAPPING_TEST_RELEASE(); }
-                fd = -1;
-            }
-        };
+                if (fd >= 0)
+                {
+                    if (::close(fd) == 0) { INK_LOG_MAPPING_TEST_RELEASE(); }
+                    fd = -1;
+                }
+            });
 
         bool unlink_ok = true;
         if (INK_LOG_MAPPING_TEST_FAIL(linux_shm_unlink))
@@ -625,17 +679,16 @@ private:
         if (!unlink_ok)
         {
             const int error = errno;
-            const auto detail = ink_log_mapping_detail::native_error("errno", error);
-            // Best-effort removal if the first unlink failed transiently; the original
-            // error is preserved and reported, and fd cleanup runs exactly once.
+            // Best-effort removal before diagnostic construction; the original
+            // error is preserved and fd cleanup runs through fd_guard on unwind.
             (void)::shm_unlink(shm_name);
-            close_fd();
+            const auto detail = ink_log_mapping_detail::native_error("errno", error);
             fail_runtime(layout, "shm_unlink", q, m, detail + " name=" + shm_name);
         }
 
         if (m > static_cast<std::size_t>(std::numeric_limits<off_t>::max()))
         {
-            close_fd();
+            INK_LOG_MAPPING_TEST_DIAGNOSTIC_ALLOC();
             fail_length(layout,
                         "ftruncate",
                         q,
@@ -658,7 +711,6 @@ private:
         {
             const int error = errno;
             const auto detail = ink_log_mapping_detail::native_error("errno", error);
-            close_fd();
             fail_runtime(layout, "ftruncate", q, m, detail);
         }
 
@@ -683,19 +735,19 @@ private:
         {
             const int error = errno;
             const auto detail = ink_log_mapping_detail::native_error("errno", error);
-            close_fd();
             fail_runtime(layout, "mmap(reserve)", q, m, detail);
         }
         INK_LOG_MAPPING_TEST_ACQUIRE();
 
-        auto unmap_region = [&]() noexcept
-        {
-            if (reserve != nullptr)
+        ink_log_mapping_detail::ScopeExit reserve_guard(
+            [&]() noexcept
             {
-                if (::munmap(reserve, total) == 0) { INK_LOG_MAPPING_TEST_RELEASE(); }
-                reserve = nullptr;
-            }
-        };
+                if (reserve != nullptr)
+                {
+                    if (::munmap(reserve, total) == 0) { INK_LOG_MAPPING_TEST_RELEASE(); }
+                    reserve = nullptr;
+                }
+            });
 
         void* primary = nullptr;
         bool primary_ok = true;
@@ -721,13 +773,11 @@ private:
         if (!primary_ok)
         {
             const int error = errno != 0 ? errno : EINVAL;
-            const auto detail = ink_log_mapping_detail::native_error("errno", error);
             if (primary != nullptr && primary != MAP_FAILED && primary != reserve)
             {
                 ::munmap(primary, m);
             }
-            unmap_region();
-            close_fd();
+            const auto detail = ink_log_mapping_detail::native_error("errno", error);
             fail_runtime(layout, "mmap(primary MAP_SHARED|MAP_FIXED)", q, m, detail);
         }
 
@@ -756,13 +806,11 @@ private:
         if (!mirror_ok)
         {
             const int error = errno != 0 ? errno : EINVAL;
-            const auto detail = ink_log_mapping_detail::native_error("errno", error);
             if (mirror != nullptr && mirror != MAP_FAILED && mirror != mirror_target)
             {
                 ::munmap(mirror, m);
             }
-            unmap_region();
-            close_fd();
+            const auto detail = ink_log_mapping_detail::native_error("errno", error);
             fail_runtime(layout, "mmap(mirror MAP_SHARED|MAP_FIXED)", q, m, detail);
         }
 
@@ -771,14 +819,15 @@ private:
         if (!close_ok)
         {
             const int error = errno;
-            const auto detail = ink_log_mapping_detail::native_error("errno", error);
             fd = -1;
             INK_LOG_MAPPING_TEST_RELEASE();
-            unmap_region();
+            const auto detail = ink_log_mapping_detail::native_error("errno", error);
             fail_runtime(layout, "close", q, m, detail);
         }
         INK_LOG_MAPPING_TEST_RELEASE();
         fd = -1;
+        fd_guard.release();
+        reserve_guard.release();
 
         mapped_base_ = reserve;
         view_length_ = m;
@@ -863,33 +912,45 @@ private:
         const DWORD section_low = static_cast<DWORD>(static_cast<unsigned long long>(m) & 0xFFFFFFFFu);
 
         void* base = nullptr;
+        bool reserve_ok = true;
         if (INK_LOG_MAPPING_TEST_FAIL(win_reserve))
         {
             ::SetLastError(ERROR_GEN_FAILURE);
-            const DWORD error = ::GetLastError();
-            fail_runtime(layout,
-                         "VirtualAlloc2(MEM_RESERVE|MEM_RESERVE_PLACEHOLDER)",
-                         q,
-                         m,
-                         ink_log_mapping_detail::native_error_win(error));
+            reserve_ok = false;
         }
-        base = api.virtual_alloc2(::GetCurrentProcess(),
-                                  nullptr,
-                                  static_cast<SIZE_T>(total),
-                                  MEM_RESERVE | ink_log_mapping_detail::mem_reserve_placeholder,
-                                  PAGE_NOACCESS,
-                                  nullptr,
-                                  0);
-        if (base == nullptr)
+        else
         {
-            const DWORD error = ::GetLastError();
+            base = api.virtual_alloc2(::GetCurrentProcess(),
+                                      nullptr,
+                                      static_cast<SIZE_T>(total),
+                                      MEM_RESERVE | ink_log_mapping_detail::mem_reserve_placeholder,
+                                      PAGE_NOACCESS,
+                                      nullptr,
+                                      0);
+            reserve_ok = base != nullptr;
+        }
+        if (!reserve_ok)
+        {
+            const DWORD raw_error = ::GetLastError();
+            const DWORD error = raw_error != 0 ? raw_error : ERROR_GEN_FAILURE;
+            const auto detail = ink_log_mapping_detail::native_error_win(error);
             fail_runtime(layout,
                          "VirtualAlloc2(MEM_RESERVE|MEM_RESERVE_PLACEHOLDER)",
                          q,
                          m,
-                         ink_log_mapping_detail::native_error_win(error));
+                         detail);
         }
         INK_LOG_MAPPING_TEST_ACQUIRE(); // one 2*M reservation placeholder
+
+        ink_log_mapping_detail::ScopeExit reserve_guard(
+            [&]() noexcept
+            {
+                if (base != nullptr)
+                {
+                    if (::VirtualFree(base, 0, MEM_RELEASE)) { INK_LOG_MAPPING_TEST_RELEASE(); }
+                    base = nullptr;
+                }
+            });
 
         bool split_ok = true;
         if (INK_LOG_MAPPING_TEST_FAIL(win_split))
@@ -905,73 +966,82 @@ private:
         }
         if (!split_ok)
         {
-            const DWORD error = ::GetLastError();
+            const DWORD raw_error = ::GetLastError();
+            const DWORD error = raw_error != 0 ? raw_error : ERROR_GEN_FAILURE;
             const auto detail = ink_log_mapping_detail::native_error_win(error);
-            if (::VirtualFree(base, 0, MEM_RELEASE)) { INK_LOG_MAPPING_TEST_RELEASE(); }
-            fail_runtime(layout,
-                         "VirtualFree(MEM_PRESERVE_PLACEHOLDER)",
-                         q,
-                         m,
-                         detail);
+            fail_runtime(layout, "VirtualFree(MEM_PRESERVE_PLACEHOLDER)", q, m, detail);
         }
         // Split: one reservation became two independent placeholders.
+        reserve_guard.release();
         INK_LOG_MAPPING_TEST_RELEASE();
         INK_LOG_MAPPING_TEST_ACQUIRE();
         INK_LOG_MAPPING_TEST_ACQUIRE();
 
-        void* const second_placeholder = static_cast<std::byte*>(base) + m;
-        auto release_placeholders = [&]() noexcept
-        {
-            if (base != nullptr)
+        void* second_placeholder = static_cast<std::byte*>(base) + m;
+        ink_log_mapping_detail::ScopeExit first_placeholder_guard(
+            [&]() noexcept
             {
-                if (::VirtualFree(base, 0, MEM_RELEASE)) { INK_LOG_MAPPING_TEST_RELEASE(); }
-            }
-            if (second_placeholder != nullptr)
-            {
-                if (::VirtualFree(second_placeholder, 0, MEM_RELEASE))
+                if (base != nullptr)
                 {
-                    INK_LOG_MAPPING_TEST_RELEASE();
+                    if (::VirtualFree(base, 0, MEM_RELEASE)) { INK_LOG_MAPPING_TEST_RELEASE(); }
+                    base = nullptr;
                 }
-            }
-        };
+            });
+        ink_log_mapping_detail::ScopeExit second_placeholder_guard(
+            [&]() noexcept
+            {
+                if (second_placeholder != nullptr)
+                {
+                    if (::VirtualFree(second_placeholder, 0, MEM_RELEASE))
+                    {
+                        INK_LOG_MAPPING_TEST_RELEASE();
+                    }
+                    second_placeholder = nullptr;
+                }
+            });
 
         HANDLE section = nullptr;
+        bool section_ok = true;
         if (INK_LOG_MAPPING_TEST_FAIL(win_create_section))
         {
             ::SetLastError(ERROR_GEN_FAILURE);
-            const DWORD error = ::GetLastError();
-            const auto detail = ink_log_mapping_detail::native_error_win(error);
-            release_placeholders();
-            fail_runtime(layout, "CreateFileMappingW", q, m, detail);
+            section_ok = false;
         }
-        section = ::CreateFileMappingW(INVALID_HANDLE_VALUE,
-                                       nullptr,
-                                       PAGE_READWRITE,
-                                       section_high,
-                                       section_low,
-                                       nullptr);
-        if (section == nullptr)
+        else
         {
-            const DWORD error = ::GetLastError();
+            section = ::CreateFileMappingW(INVALID_HANDLE_VALUE,
+                                           nullptr,
+                                           PAGE_READWRITE,
+                                           section_high,
+                                           section_low,
+                                           nullptr);
+            section_ok = section != nullptr;
+        }
+        if (!section_ok)
+        {
+            const DWORD raw_error = ::GetLastError();
+            const DWORD error = raw_error != 0 ? raw_error : ERROR_GEN_FAILURE;
             const auto detail = ink_log_mapping_detail::native_error_win(error);
-            release_placeholders();
             fail_runtime(layout, "CreateFileMappingW", q, m, detail);
         }
         INK_LOG_MAPPING_TEST_ACQUIRE(); // section handle
 
-        auto close_section = [&]() noexcept
-        {
-            if (section != nullptr)
+        ink_log_mapping_detail::ScopeExit section_guard(
+            [&]() noexcept
             {
-                if (::CloseHandle(section)) { INK_LOG_MAPPING_TEST_RELEASE(); }
-                section = nullptr;
-            }
-        };
+                if (section != nullptr)
+                {
+                    if (::CloseHandle(section)) { INK_LOG_MAPPING_TEST_RELEASE(); }
+                    section = nullptr;
+                }
+            });
 
         void* primary = nullptr;
+        bool primary_ok = true;
         if (INK_LOG_MAPPING_TEST_FAIL(win_map_first))
         {
             ::SetLastError(ERROR_GEN_FAILURE);
+            primary_ok = false;
         }
         else
         {
@@ -984,27 +1054,39 @@ private:
                                     PAGE_READWRITE,
                                     nullptr,
                                     0);
+            primary_ok = primary == base;
         }
-        if (INK_LOG_MAPPING_TEST_FAIL(win_map_first) || primary != base)
+        if (!primary_ok)
         {
-            const DWORD error = ::GetLastError() != 0 ? ::GetLastError() : ERROR_INVALID_ADDRESS;
-            const auto detail = ink_log_mapping_detail::native_error_win(error);
+            const DWORD raw_error = ::GetLastError();
+            const DWORD error = raw_error != 0 ? raw_error : ERROR_INVALID_ADDRESS;
             if (primary != nullptr && primary != base)
             {
                 api.unmap_view_ex(primary, 0);
             }
-            release_placeholders();
-            close_section();
+            const auto detail = ink_log_mapping_detail::native_error_win(error);
             fail_runtime(layout, "MapViewOfFile3(primary)", q, m, detail);
         }
         // Placeholder 1 became the primary mapped view.
+        first_placeholder_guard.release();
         INK_LOG_MAPPING_TEST_RELEASE();
         INK_LOG_MAPPING_TEST_ACQUIRE();
+        ink_log_mapping_detail::ScopeExit primary_view_guard(
+            [&]() noexcept
+            {
+                if (base != nullptr)
+                {
+                    if (api.unmap_view_ex(base, 0)) { INK_LOG_MAPPING_TEST_RELEASE(); }
+                    base = nullptr;
+                }
+            });
 
         void* mirror = nullptr;
+        bool mirror_ok = true;
         if (INK_LOG_MAPPING_TEST_FAIL(win_map_second))
         {
             ::SetLastError(ERROR_GEN_FAILURE);
+            mirror_ok = false;
         }
         else
         {
@@ -1017,28 +1099,26 @@ private:
                                    PAGE_READWRITE,
                                    nullptr,
                                    0);
+            mirror_ok = mirror == second_placeholder;
         }
-        if (INK_LOG_MAPPING_TEST_FAIL(win_map_second) || mirror != second_placeholder)
+        if (!mirror_ok)
         {
-            const DWORD error = ::GetLastError() != 0 ? ::GetLastError() : ERROR_INVALID_ADDRESS;
-            const auto detail = ink_log_mapping_detail::native_error_win(error);
+            const DWORD raw_error = ::GetLastError();
+            const DWORD error = raw_error != 0 ? raw_error : ERROR_INVALID_ADDRESS;
             if (mirror != nullptr && mirror != second_placeholder)
             {
                 api.unmap_view_ex(mirror, 0);
             }
-            // First half is a mapped view now; second is still a placeholder.
-            if (api.unmap_view_ex(base, 0)) { INK_LOG_MAPPING_TEST_RELEASE(); }
-            if (::VirtualFree(second_placeholder, 0, MEM_RELEASE))
-            {
-                INK_LOG_MAPPING_TEST_RELEASE();
-            }
-            close_section();
+            const auto detail = ink_log_mapping_detail::native_error_win(error);
             fail_runtime(layout, "MapViewOfFile3(mirror)", q, m, detail);
         }
         // Placeholder 2 became the mirror mapped view.
+        second_placeholder_guard.release();
         INK_LOG_MAPPING_TEST_RELEASE();
         INK_LOG_MAPPING_TEST_ACQUIRE();
 
+        primary_view_guard.release();
+        section_guard.release();
         mapped_base_ = base;
         view_length_ = m;
         mapping_handle_ = section;
@@ -1057,6 +1137,7 @@ private:
             m > static_cast<std::size_t>(std::numeric_limits<mach_vm_address_t>::max()) ||
             total > static_cast<std::size_t>(std::numeric_limits<std::uintptr_t>::max()))
         {
+            INK_LOG_MAPPING_TEST_DIAGNOSTIC_ALLOC();
             fail_length(layout,
                         "mach_vm_allocate",
                         q,
@@ -1079,14 +1160,12 @@ private:
         }
         if (kr != KERN_SUCCESS)
         {
-            fail_runtime(layout,
-                         "mach_vm_allocate",
-                         q,
-                         m,
-                         ink_log_mapping_detail::mach_error_detail(kr));
+            const auto detail = ink_log_mapping_detail::mach_error_detail(kr);
+            fail_runtime(layout, "mach_vm_allocate", q, m, detail);
         }
         if (base == 0)
         {
+            INK_LOG_MAPPING_TEST_DIAGNOSTIC_ALLOC();
             fail_runtime(layout,
                          "mach_vm_allocate(address validation)",
                          q,
@@ -1094,37 +1173,32 @@ private:
                          "invalid allocated base=0");
         }
         INK_LOG_MAPPING_TEST_ACQUIRE(); // one 2*M Mach VM allocation (owned immediately)
+        ink_log_mapping_detail::ScopeExit allocation_guard(
+            [&]() noexcept
+            {
+                if (base != 0)
+                {
+                    if (::mach_vm_deallocate(::mach_task_self(),
+                                             base,
+                                             static_cast<mach_vm_size_t>(total)) == KERN_SUCCESS)
+                    {
+                        INK_LOG_MAPPING_TEST_RELEASE();
+                    }
+                    base = 0;
+                }
+            });
         if ((base % static_cast<mach_vm_address_t>(layout.page_size)) != 0 ||
             base > static_cast<mach_vm_address_t>(std::numeric_limits<std::uintptr_t>::max()) ||
             base > static_cast<mach_vm_address_t>(max_size - m))
         {
+            INK_LOG_MAPPING_TEST_DIAGNOSTIC_ALLOC();
             const auto detail = "invalid allocated base=" + std::to_string(base);
-            if (::mach_vm_deallocate(::mach_task_self(),
-                                     base,
-                                     static_cast<mach_vm_size_t>(total)) == KERN_SUCCESS)
-            {
-                INK_LOG_MAPPING_TEST_RELEASE();
-            }
             fail_runtime(layout,
                          "mach_vm_allocate(address validation)",
                          q,
                          m,
                          detail);
         }
-
-        auto deallocate = [&]() noexcept
-        {
-            if (base != 0)
-            {
-                if (::mach_vm_deallocate(::mach_task_self(),
-                                         base,
-                                         static_cast<mach_vm_size_t>(total)) == KERN_SUCCESS)
-                {
-                    INK_LOG_MAPPING_TEST_RELEASE();
-                }
-                base = 0;
-            }
-        };
 
         const mach_vm_address_t target =
             base + static_cast<mach_vm_address_t>(m);
@@ -1162,14 +1236,15 @@ private:
             }
             else
             {
+                INK_LOG_MAPPING_TEST_DIAGNOSTIC_ALLOC();
                 detail = "kr=0 returned_target=" + std::to_string(remap_target) +
                          " expected_target=" + std::to_string(target) +
                          " current_protection=" + std::to_string(current_protection) +
                          " maximum_protection=" + std::to_string(maximum_protection);
             }
-            deallocate();
             fail_runtime(layout, "mach_vm_remap", q, m, detail);
         }
+        allocation_guard.release();
 
         mapped_base_ = reinterpret_cast<void*>(static_cast<std::uintptr_t>(base));
         view_length_ = m;

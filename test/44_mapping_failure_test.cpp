@@ -4,7 +4,10 @@
 #include <catch2/catch_test_macros.hpp>
 #include <cstddef>
 #include <cstring>
+#include <filesystem>
 #include <format>
+#include <fstream>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -21,11 +24,13 @@ struct HookGuard
     {
         ink_log_mapping_test_hook::clear_failure();
         ink_log_mapping_test_hook::clear_granularity_override();
+        ink_log_mapping_test_hook::clear_diagnostic_alloc_failure();
     }
     ~HookGuard()
     {
         ink_log_mapping_test_hook::clear_failure();
         ink_log_mapping_test_hook::clear_granularity_override();
+        ink_log_mapping_test_hook::clear_diagnostic_alloc_failure();
     }
 };
 
@@ -99,6 +104,86 @@ void verify_failure_point(ink_log_mapping_test_hook::FailurePoint point,
         auto read = recovered.read_span();
         REQUIRE(read.size() >= 32);
         REQUIRE(read.data()[0] == std::byte {0x66});
+        recovered.consume(32);
+        recovered.commit_read();
+    }
+    require_clean_resources();
+}
+
+#if defined(__linux__)
+std::size_t count_linux_open_fds()
+{
+    std::size_t count = 0;
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator("/proc/self/fd", ec))
+    {
+        (void)entry;
+        ++count;
+    }
+    REQUIRE_FALSE(ec);
+    return count;
+}
+
+std::size_t count_linux_mirror_maps()
+{
+    std::ifstream maps("/proc/self/maps");
+    REQUIRE(maps.good());
+    std::string line;
+    std::size_t count = 0;
+    while (std::getline(maps, line))
+    {
+        if (line.find("ink_log_mirror_") != std::string::npos) { ++count; }
+    }
+    return count;
+}
+#endif
+
+void verify_diagnostic_failure_point(ink_log_mapping_test_hook::FailurePoint point)
+{
+    ink_log_mapping_test_hook::clear_failure();
+    ink_log_mapping_test_hook::clear_diagnostic_alloc_failure();
+    REQUIRE(ink_log_mapping_test_hook::live() == 0);
+    ink_log_mapping_test_hook::reset_stats();
+#if defined(__linux__)
+    const auto fds_before = count_linux_open_fds();
+    const auto maps_before = count_linux_mirror_maps();
+#endif
+    ink_log_mapping_test_hook::set_failure(point);
+    ink_log_mapping_test_hook::fail_next_diagnostic_alloc_once();
+    bool caught_bad_alloc = false;
+    try
+    {
+        SpscRingBuffer failed(4096);
+        (void)failed;
+    }
+    catch (const std::bad_alloc&)
+    {
+        caught_bad_alloc = true;
+    }
+    catch (...)
+    {
+    }
+    REQUIRE(caught_bad_alloc);
+    ink_log_mapping_test_hook::clear_failure();
+    ink_log_mapping_test_hook::clear_diagnostic_alloc_failure();
+    require_clean_resources();
+#if defined(__linux__)
+    REQUIRE(count_linux_open_fds() == fds_before);
+    REQUIRE(count_linux_mirror_maps() == maps_before);
+#endif
+
+    ink_log_mapping_test_hook::reset_stats();
+    {
+        SpscRingBuffer recovered(4096);
+        REQUIRE(recovered.is_mirrored());
+        REQUIRE(recovered.capacity() == 4096);
+        auto span = recovered.write_span(32);
+        REQUIRE_FALSE(span.empty());
+        std::memset(span.data(), 0x5a, 32);
+        recovered.commit(32);
+        auto read = recovered.read_span();
+        REQUIRE(read.size() >= 32);
+        REQUIRE(read.data()[0] == std::byte {0x5a});
         recovered.consume(32);
         recovered.commit_read();
     }
@@ -329,5 +414,37 @@ TEST_CASE("concurrent first-use mirrored mapping creation succeeds with unique r
     require_clean_resources();
 #else
     SUCCEED("mapping test hooks disabled; concurrency test skipped");
+#endif
+}
+
+
+TEST_CASE("diagnostic allocation failure during mapping error construction releases all resources",
+          "[spsc][mapping][failure][diagnostic_alloc]")
+{
+#ifdef INK_LOG_MIRRORED_MAPPING_TEST_HOOKS
+    HookGuard guard;
+    REQUIRE(ink_log_mapping_test_hook::live() == 0);
+    ink_log_mapping_test_hook::reset_stats();
+#if defined(__linux__)
+    verify_diagnostic_failure_point(ink_log_mapping_test_hook::FailurePoint::linux_shm_open);
+    verify_diagnostic_failure_point(ink_log_mapping_test_hook::FailurePoint::linux_shm_unlink);
+    verify_diagnostic_failure_point(ink_log_mapping_test_hook::FailurePoint::linux_ftruncate);
+    verify_diagnostic_failure_point(ink_log_mapping_test_hook::FailurePoint::linux_reserve);
+    verify_diagnostic_failure_point(ink_log_mapping_test_hook::FailurePoint::linux_map_primary);
+    verify_diagnostic_failure_point(ink_log_mapping_test_hook::FailurePoint::linux_map_mirror);
+#elif defined(_WIN32)
+    verify_diagnostic_failure_point(ink_log_mapping_test_hook::FailurePoint::win_reserve);
+    verify_diagnostic_failure_point(ink_log_mapping_test_hook::FailurePoint::win_split);
+    verify_diagnostic_failure_point(ink_log_mapping_test_hook::FailurePoint::win_create_section);
+    verify_diagnostic_failure_point(ink_log_mapping_test_hook::FailurePoint::win_map_first);
+    verify_diagnostic_failure_point(ink_log_mapping_test_hook::FailurePoint::win_map_second);
+#elif defined(__APPLE__)
+    verify_diagnostic_failure_point(ink_log_mapping_test_hook::FailurePoint::mac_allocate);
+    verify_diagnostic_failure_point(ink_log_mapping_test_hook::FailurePoint::mac_remap);
+#else
+    FAIL("unsupported platform for diagnostic allocation failure test");
+#endif
+#else
+    SUCCEED("mapping test hooks disabled; diagnostic allocation failure test skipped");
 #endif
 }
