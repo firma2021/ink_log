@@ -259,7 +259,7 @@ int main()
                     "JsonEventSink output");
     }
 
-    // 6) DefaultPattern (Time/current_zone) + process id/thread id/thread name
+    // 6) DefaultPattern (Time/time backend) + process id/thread id/thread name
     {
         using ProbePattern =
             Pattern<Time, Literal<" ">, ProcessId, Literal<" ">, ThreadId, Literal<" ">,
@@ -421,6 +421,7 @@ int main()
         std::printf("PROBE_INFO mapping_mirrored=%d mapping_view_length=%zu\n",
                     mirrored ? 1 : 0,
                     ring.view_length());
+        std::printf("PROBE_INFO time_backend=%s\n", ink_log_time_detail::backend_name());
     }
 
     // 12) legacy JsonSink byte fields already checked; FileSink direct write:

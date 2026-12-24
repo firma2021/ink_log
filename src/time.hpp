@@ -1,5 +1,6 @@
 #pragma once
 
+#include "time_backend.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -26,13 +27,13 @@
     #include <process.h>
     #include <windows.h>
 #endif
-// 0.2.0 的 TimeFormatter / RotatingFileSink 等依赖 C++20/23 <chrono> 时区数据库
-// （current_zone / zoned_time / get_info）。缺少完整 tzdb 的标准库（旧 libstdc++、
-// 未启用 tzdb 的 libc++/AppleClang、旧 MSVC）不做静默降级，给出明确编译错误。
-#if !defined(__cpp_lib_chrono) || (__cpp_lib_chrono < 201907L) || \
-    defined(_LIBCPP_HAS_NO_TIME_ZONE_DATABASE)
+// 已选定的时间后端：Linux libstdc++ / Windows MSVC 保留 std::chrono tzdb；
+// Linux/macOS libc++ 使用 POSIX localtime_r（见 time_backend.hpp），不依赖
+// libc++ 私有的 tzdb 开关，也不在 POSIX 分支引用 current_zone/zoned_time/get_info。
+#if INK_LOG_TIME_BACKEND_CHRONO_TZDB && \
+    (!defined(__cpp_lib_chrono) || (__cpp_lib_chrono < 201907L))
     #error "ink_log requires C++23 std::chrono time zone database support (current_zone/zoned_time/get_info); \
-this toolchain/standard library lacks tzdb support. TimeFormatter/DefaultPattern/RotatingFileSink/JsonSink time fields are unavailable."
+the selected chrono-tzdb backend is unavailable for this toolchain/standard library."
 #endif
 
 // ==========================================
@@ -96,6 +97,7 @@ struct TimeFormatter
         twoDigits(buf + 2, value % 100);
     }
 
+#if INK_LOG_TIME_BACKEND_CHRONO_TZDB
     static char* format_to(char* pos, std::chrono::system_clock::time_point point) noexcept
     {
         using namespace std::chrono;
@@ -169,6 +171,55 @@ struct TimeFormatter
         std::memcpy(pos, timeString, 23);
         return pos + 23;
     }
+#else
+    static char* format_to(char* pos, std::chrono::system_clock::time_point point) noexcept
+    {
+        using namespace std::chrono;
+        static thread_local seconds cached_secs {seconds::min()};
+        static thread_local bool cache_valid = false;
+        static thread_local char timeString[24] = "1970-01-01 00:00:00.000";
+
+        const auto floored = floor<seconds>(point);
+        const seconds secs = floored.time_since_epoch();
+        if (!cache_valid || secs != cached_secs) [[unlikely]]
+        {
+            ink_log_time_detail::LocalTimeParts parts {};
+            if (!ink_log_time_detail::local_time_parts(point, parts))
+            {
+                cache_valid = false;
+                cached_secs = seconds::min();
+                std::memcpy(pos, ink_log_time_detail::kInvalidFormattedTime, 23);
+                return pos + 23;
+            }
+
+            fourDigits(timeString, parts.year);
+            timeString[4] = '-';
+            twoDigits(timeString + 5, static_cast<int>(parts.month));
+            timeString[7] = '-';
+            twoDigits(timeString + 8, static_cast<int>(parts.day));
+            timeString[10] = ' ';
+            twoDigits(timeString + 11, static_cast<int>(parts.hour));
+            timeString[13] = ':';
+            twoDigits(timeString + 14, static_cast<int>(parts.minute));
+            timeString[16] = ':';
+            twoDigits(timeString + 17, static_cast<int>(parts.second));
+            timeString[19] = '.';
+            cached_secs = secs;
+            cache_valid = true;
+        }
+
+        const auto subsecond = duration_cast<milliseconds>(point - floored).count();
+        if (subsecond < 0 || subsecond > 999) [[unlikely]]
+        {
+            std::memcpy(pos, ink_log_time_detail::kInvalidFormattedTime, 23);
+            return pos + 23;
+        }
+        threeDigits(timeString + 20, static_cast<int>(subsecond));
+
+        std::memcpy(pos, timeString, 23);
+        return pos + 23;
+    }
+#endif
 };
 
 

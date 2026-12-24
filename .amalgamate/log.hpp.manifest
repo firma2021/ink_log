@@ -5,7 +5,7 @@
   "/home/firma/Documents/my_cpp_projects/ink_log/src",
   "/home/firma/Documents/my_cpp_projects/ink_log"
  ],
- "output_mtime_ns": 1798107456960471820,
+ "output_mtime_ns": 1798107741786049202,
  "files": [
   {
    "path": "/home/firma/Documents/my_cpp_projects/ink_log/src/log.hpp",
@@ -24,8 +24,13 @@
   },
   {
    "path": "/home/firma/Documents/my_cpp_projects/ink_log/src/time.hpp",
-   "mtime_ns": 1798000688131190714,
-   "size": 10736
+   "mtime_ns": 1798107661754269412,
+   "size": 12695
+  },
+  {
+   "path": "/home/firma/Documents/my_cpp_projects/ink_log/src/time_backend.hpp",
+   "mtime_ns": 1798107661754081900,
+   "size": 5565
   },
   {
    "path": "/home/firma/Documents/my_cpp_projects/ink_log/src/record_metadata.hpp",
@@ -74,8 +79,8 @@
   },
   {
    "path": "/home/firma/Documents/my_cpp_projects/ink_log/src/rotating_file_sink.hpp",
-   "mtime_ns": 1798107173341953999,
-   "size": 12254
+   "mtime_ns": 1798107623865677799,
+   "size": 12697
   },
   {
    "path": "/home/firma/Documents/my_cpp_projects/ink_log/src/json_sink.hpp",

@@ -3,6 +3,7 @@
 #include "common.hpp"
 #include "format.hpp"
 #include "stream_io.hpp"
+#include "time_backend.hpp"
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -165,9 +166,13 @@ private:
         const auto now = current_time();
         const auto len = static_cast<std::size_t>(msg.total_len);
 
-        // 按本地日期轮转（非 UTC）
-        const auto local_now = std::chrono::floor<std::chrono::days>(
-            std::chrono::zoned_time {std::chrono::current_zone(), now}.get_local_time());
+        // 按本地日期轮转（非 UTC）；每次写入都按当次 now 的本地年月日判断，
+        // 不缓存到下一个午夜。转换失败显式报错，且不改变现有文件状态。
+        std::chrono::local_days local_now {};
+        if (!ink_log_time_detail::local_date_from_time_point(now, local_now))
+        {
+            throw LogError {"RotatingFileSink: failed to convert current time to local date"};
+        }
 
         // 上一次 rotate() 打开失败后，下一次写必须先按原目标重新打开；
         // 不重复执行备份迁移或递增轮转索引。打开成功后再重新检查日期/大小。
@@ -336,9 +341,13 @@ private:
         }
 
         const auto now = current_time();
-        // 使用本地日期（非 UTC），符合用户直觉
-        log_day = std::chrono::floor<std::chrono::days>(
-            std::chrono::zoned_time {std::chrono::current_zone(), now}.get_local_time());
+        // 使用本地日期（非 UTC），符合用户直觉；转换失败显式报错，不留下打开文件。
+        std::chrono::local_days local_day {};
+        if (!ink_log_time_detail::local_date_from_time_point(now, local_day))
+        {
+            throw LogError {"RotatingFileSink: failed to convert current time to local date"};
+        }
+        log_day = local_day;
         rotation_index = 1;
         open_file(now);
     }

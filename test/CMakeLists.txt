@@ -68,6 +68,7 @@ set(UNIT_TEST_SOURCES
     42_step11_runtime_optimizations_test.cpp
     43_d1_tls_mru_test.cpp
     44_mapping_failure_test.cpp
+    45_posix_time_backend_test.cpp
 )
 
 foreach(source IN LISTS UNIT_TEST_SOURCES)
@@ -125,6 +126,16 @@ foreach(source IN LISTS UNIT_TEST_SOURCES)
         set_tests_properties(ink_log.${name} PROPERTIES TIMEOUT 20)
     endif()
     if(source STREQUAL "43_d1_tls_mru_test.cpp")
+        set_tests_properties(ink_log.${name} PROPERTIES TIMEOUT 60)
+    endif()
+    if(source STREQUAL "45_posix_time_backend_test.cpp")
+        if(UNIX)
+            target_compile_definitions(${name} PRIVATE
+                INK_LOG_TIME_FORCE_POSIX=1
+                INK_LOG_TIME_TEST_HOOKS
+                INK_LOG_ROTATING_TEST_HOOKS
+            )
+        endif()
         set_tests_properties(ink_log.${name} PROPERTIES TIMEOUT 60)
     endif()
 endforeach()
