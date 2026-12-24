@@ -10,7 +10,7 @@
 
 当前版本：**0.2.0**（版本唯一来源为 `CMakeLists.txt` 的 `project(ink_log VERSION 0.2.0)`）。
 
-> **验证范围说明（重要）**：版本仍为 **0.2.0**。Step16A 已将 SPSC 异步队列改为三端原生双镜像（Linux `shm_open`+`mmap MAP_FIXED`、Windows `VirtualAlloc2`+Placeholder+`MapViewOfFile3`、macOS `mach_vm_allocate`+`mach_vm_remap`），取消普通缓冲区回退。真实 GitHub Actions run [51493027176](https://github.com/firma2021/ink_log/actions/runs/51493027176)（提交 `00cf824`）结果：Ubuntu GCC/Clang Release/Debug 各 **45/45 CTest**、Ubuntu GCC ASan+UBSan/TSan 各 **45/45**；**Windows MSVC 映射探针 + Release/Debug 各 45/45 CTest + 示例 13–22 + 安装/消费者通过**；macOS AppleClang 21.0.0 arm64 与 Clang+libc++ 原生映射探针实际通过（page 16384/4096、alias/cross-tail ok），但二者整库因工具链缺 C++23 chrono tzdb `current_zone`（capability code=22）**未验证**；ARM 其他架构及其他 Unix 未实测。本地 Linux GCC 16.2.1/Clang 23.1.7 同样通过完整矩阵、独立探针与负向别名对照。详见 [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) 与 [docs/STEP16A-WINDOWS-SPSC-RESULT.md](docs/STEP16A-WINDOWS-SPSC-RESULT.md)。
+> **验证范围说明（重要）**：版本仍为 **0.2.0**。Step16A 已将 SPSC 异步队列改为三端原生双镜像（Linux `shm_open`+`mmap MAP_FIXED`、Windows `VirtualAlloc2`+Placeholder+`MapViewOfFile3`、macOS `mach_vm_allocate`+`mach_vm_remap`），取消普通缓冲区回退；真实 GitHub Actions run [51493027176](https://github.com/firma2021/ink_log/actions/runs/51493027176)（提交 `00cf824`）的 Ubuntu GCC/Clang/sanitizers 与 Windows MSVC **45/45 CTest** 及映射探针通过，macOS arm64 与 Clang+libc++ 仅映射探针通过（整库当时因缺 chrono tzdb code=22 未验证）。Step16B 已修复 RotatingFileSink 轮转失败空流写入与映射构造期 RAII/诊断期异常清理，并新增编译期时间后端：Linux libstdc++ 与 Windows MSVC 保留 chrono-tzdb，**macOS 与 Linux libc++ 自动选择 POSIX `localtime_r`**；本地最终 Linux GCC 16.2.1/Clang 23.1.7（libstdc++）：`ci_check.sh` Release/Debug 各 **46/46 CTest**、`verify_release.sh` Release/Debug/ASan+UBSan/TSan 各 **46/46 CTest**，示例 13–22、安装消费者、库-only、模块化、单头文件（416,583 B，SHA-256 `b40da6e9…bc5e3`）与修复反例探针通过。**Step16B 未推送/未触发远程 workflow**：macOS/AppleClang 与 Linux libc++ 整库、Windows Step16B 重跑仍待授权后 runner 实测；本地强制 POSIX 的 test45 不能替代宿主 libc++ 实测。详见 [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)、[docs/STEP16A-WINDOWS-SPSC-RESULT.md](docs/STEP16A-WINDOWS-SPSC-RESULT.md) 与 [docs/STEP16B-PLATFORM-RC-RESULT.md](docs/STEP16B-PLATFORM-RC-RESULT.md)。
 
 ---
 
@@ -78,7 +78,7 @@ scripts/verify_release.sh
 
 | 选项 | 默认值 | 说明 |
 | --- | --- | --- |
-| `INK_LOG_BUILD_TEST` | **OFF** | 构建 45 个 CTest 单测（需要 Catch2） |
+| `INK_LOG_BUILD_TEST` | **OFF** | 构建 46 个 CTest 单测（需要 Catch2；含新增 `45_posix_time_backend_test`，非 POSIX 平台该目标仅跳过 POSIX 用例） |
 | `INK_LOG_BUILD_EXAMPLES` | **OFF** | 构建示例 |
 | `INK_LOG_BUILD_BENCH` | OFF | 构建 benchmark |
 | `INK_LOG_BUILD_REFERENCE` | OFF | 构建独立参考组件 `PrintStream` |
@@ -291,7 +291,7 @@ template <RuntimeSinkDerived> SinkConfig runtime_sink(std::shared_ptr<RuntimeSin
 | --- | --- | --- |
 | `ConsoleSink` (`console`) | rendered | 颜色模式 `Auto`/`Always`/`Never`，风格 `HeaderOnly`（默认）/`WholeLine`；`<=warn` 走 stdout，`error` 走 stderr；共享流写入使用锁定 `fwrite`；多行消息后续行重复 header；`Auto` 通过 `isatty` 判断终端（Unix/Windows 分支；非支持平台返回无色）。 |
 | `FileSink` (`file`) | rendered | `FILE*` 独占写者，Linux/glibc 使用 `fwrite_unlocked`（Windows `_fwrite_nolock`，其他平台回退 `fwrite`）；`Mode::Append` 默认，`Trunc` 清空；多行消息每行重复 header；`flush` 仅用户态缓冲，`sync` 为 flush + `fsync`/`_commit`。 |
-| `RotatingFileSink` (`rotating_file`) | rendered | 配置 `max_file_size=100MB`（0 不限）、`max_backup_files=10`（0 不限）、`flush_interval=3000ms`；`flush_interval > 0` 按时间间隔自动 flush，`flush_interval == 0` **每次 write 后自动 flush**（0.2.0 起代码与文档一致，并新增同步/异步/ManualPump/轮转/异常恢复测试）；当前/备份命名 `{stem}-{index}{ext}`；本地日期变更或超大小触发轮转/备份；`flush/sync` 语义同文件；每条日期/时区转换成本已记录为接受成本。 |
+| `RotatingFileSink` (`rotating_file`) | rendered | 配置 `max_file_size=100MB`（0 不限）、`max_backup_files=10`（0 不限）、`flush_interval=3000ms`；`flush_interval > 0` 按时间间隔自动 flush，`flush_interval == 0` **每次 write 后自动 flush**（0.2.0 起代码与文档一致，并覆盖同步/异步/ManualPump/轮转/异常恢复）；当前/备份命名 `{stem}-{index}{ext}`；本地日期变更或超大小触发轮转/备份，每次写按当次本地日期判断；轮转打开失败后保持待重试状态，下一次写重开目标、不空流写入、不重复备份迁移；日期转换失败显式 `LogError` 且保持原文件可用；`flush/sync` 语义同文件；时间后端按平台/标准库编译期选择（chrono-tzdb 或 POSIX `localtime_r`），每条转换成本已记录为接受成本。 |
 | legacy `JsonSink` (`json`) | rendered | JSON Lines，一行一条：`{"time":"YYYY-MM-DD HH:MM:SS.mmm","level":"...","thread":"...","msg":"..."}\n`；`time` 为写出时 `system_clock::now()`，`thread` 为写出线程名（**消费者元数据**）；`msg` 为 `FormattedMsg` body（去掉尾换行）；引号/反斜杠/控制字符转义；`flush/sync` 可用。保持旧输出逐字节兼容。 |
 | `JsonEventSink` (`json_event`) | **raw-record** | 相同 JSON 字段格式，但走 raw-record 分发：`time` 使用**生产者事件时间**（异步帧元数据；同步/直接调用时在记录点取时钟），`thread` 使用**生产者线程名**；`msg` 为 legacy `LogRecordView.message`（无尾换行，按 Pattern header 预算截断）；要求生产者事件时间与线程元数据（可能增加帧大小）；引号/控制字符转义。 |
 | 旧 Sink concept (`sink(legacy_sink)`) | 由 `SinkRequirementsTrait<SinkType>` 决定（未知保守 rendered） | 任何满足 `Sink` concept（`write(FormattedMsg, handler)` + `flush(handler)`）的旧 Sink 可被 `sink(...)` 拥有并接入公开 Runtime；通过 `RuntimeSinkAdapter` 适配，可选 `sync` 否则退化 flush；异常被适配器捕获上报。 |
@@ -447,11 +447,12 @@ auto alog = async_logger<"async", 512 * 1024>() | DefaultPattern {} |
 
 ### 3.12 平台与验证边界
 
-- **已完整实测（Step16A 最终 CI + 本地）**：真实 CI run `51493027176`（提交 `00cf824`）：Ubuntu GCC/Clang 映射探针通过、Release/Debug 各 **45/45 CTest**、示例 13–22、单头文件、安装/消费者、库-only、平台探针通过；Ubuntu GCC ASan+UBSan/TSan 各 **45/45**；**Windows MSVC 映射探针（page=4096/gran=65536，Q=64/4096→M=65536 等）与 Release/Debug 各 45/45 CTest、示例 13–22、安装/消费者、库-only 全部通过**，0.3-4 原 31 个映射失败用例全部修复。本地 Linux x86_64（GCC 16.2.1/Clang 23.1.7 + libstdc++）最终 `verify_release.sh`：Release/Debug/ASan+UBSan/TSan 各 45/45、模块化、单头文件、安装/导出/消费者、测试钩子符号 0（含 `ink_log_mapping_test_hook`/`ink_log_rotating_test_hook`）、`39`/`40`/`42`/`43`/`44` 各 50 轮与 17 100 轮；独立映射探针 + 本地负向别名对照通过；见 `docs/STEP16A-WINDOWS-SPSC-RESULT.md`。0.3-4 历史基线见 `docs/STEP11-0.2-4-RESULT.md`/`docs/STEP15-0.3-4-RESULT.md`。
-- **TSan / 惰性物化测试**：`17_pipeline_test` 使用仅在 `INK_LOG_ASYNC_TEST_HOOKS` 下启用的 `on_backend_thread_start` 钩子统计真正启动的后台线程（物化前 0、首次使用后 1），不再读取 `/proc/self/task`；TSan 全量 CTest（含 17）45/45 通过，不排除该测试；不要再用 `/proc/self/task` 绝对线程数作为正式断言。
+- **Step16A 真实 CI 基线（历史，旧提交）**：run `51493027176`（提交 `00cf824`）：Ubuntu GCC/Clang/sanitizers 与 Windows MSVC 映射探针、Release/Debug 各 **45/45 CTest**、示例/消费者/库-only 通过；原 Windows 31 映射失败修复；macOS arm64 与 Clang+libc++ 仅映射探针通过（整库因缺 chrono tzdb code=22 未验证）。见 `docs/STEP16A-WINDOWS-SPSC-RESULT.md`。
+- **Step16B 本地已完整实测（最终脚本，未推送/未远程运行）**：Linux x86_64 GCC 16.2.1 / Clang 23.1.7 + libstdc++：`ci_check.sh` 与 `verify_release.sh` 的 Release/Debug/ASan+UBSan/TSan 各 **46/46 CTest**（旧 45 目标保留 + 新增 `45_posix_time_backend_test`）；示例 13–22、模块化头、单头文件（416,583 B，SHA-256 `b40da6e9fb23e4c391c65644347add7f7f4b619c6f4ce3e661ee4a8cb3dbc5e3`）、安装/导出/消费者（单配置实际 `CMAKE_BUILD_TYPE`、`ink_log_DIR`、编译命令与运行探针，含 `Ninja Multi-Config` 正/负例）、库-only、独立映射探针与负向别名对照、测试钩子符号 0（含 `ink_log_mapping_test_hook`/`ink_log_rotating_test_hook`/`ink_log_time_test_hook`）、`39`/`40`/`42`/`43`/`44` 各 50 轮与 17 100 轮通过；test34 新增轮转失败空流/日期失败回归（7281 assertions/15 cases）、test44 新增三端适用诊断期 `bad_alloc` 清理回归（259/4）、test45 强制 POSIX 固定时区/夏令时/负时间戳/轮转日期回归（45/4）；能力探针错误分类与消费者漏/错 build type 负向门禁均按预期失败；见 `docs/STEP16B-PLATFORM-RC-RESULT.md` 与 `build/step16b_work/{final_*,consumer_checks,gates,probes}`。0.3-4 历史基线见 `docs/STEP11-0.2-4-RESULT.md`/`docs/STEP15-0.3-4-RESULT.md`。
+- **TSan / 惰性物化测试**：`17_pipeline_test` 使用仅在 `INK_LOG_ASYNC_TEST_HOOKS` 下启用的 `on_backend_thread_start` 钩子统计真正启动的后台线程（物化前 0、首次使用后 1），不再读取 `/proc/self/task` 绝对线程数；Step16B 本地 Linux GCC/Clang TSan 全量 46/46（含 17）通过，不排除该测试；历史外部运行证据仍为 Step16A run 51493027176。
 - **SPSC 原生双镜像与支持条件**：所有成功初始化的异步队列必须有真实双镜像；Linux 使用 `shm_open`+`mmap(MAP_SHARED|MAP_FIXED)`，Windows 使用 `VirtualAlloc2`+`MEM_RESERVE_PLACEHOLDER`+`MEM_PRESERVE_PLACEHOLDER`+`MapViewOfFile3`+`UnmapViewOfFileEx`（Windows 10 1803+ 动态解析，缺失时异步初始化明确失败），macOS 使用 `mach_vm_allocate`+`mach_vm_remap`（目标 `base+M`、`VM_FLAGS_FIXED|VM_FLAGS_OVERWRITE`、`copy=FALSE`）；池化失败不切换到普通缓冲区/堆/跳尾填充。逻辑容量 `Q`（`capacity()`）与视图长度 `M`（`view_length()`）分离，`M=max(Q,平台粒度)`，后备/虚拟成本为 `M`/`2*M`（Windows 粒度常见 64KiB、macOS 页常见 16KiB、Linux 页 4KiB；虚拟地址数不等同常驻物理内存）；不支持异步的其它 Unix 平台会抛明确错误，但同步日志仍可编译使用。
-- **映射层已实测、整库未验证（macOS/Clang+libc++）**：macOS AppleClang 21.0.0 arm64 原生 Mach 双镜像探针实际通过（page_size=16384、Q=64/4096→M=16384、alias/cross-tail ok）；Clang+libc++ 原生映射探针也通过；但两者 capability probe 均返回 `missing-chrono-tzdb-api-current_zone (code=22)`，macOS 整库未运行/未验证，libc++ 正式构建 skipped（job 绿色为 NOT VERIFIED 语义），不能算整库通过。Intel macOS 4K 页、ARM 其他架构未实测；其他非 Linux/macOS Unix 异步显式不支持（同步日志仍可编译）。
-- **Windows/MSVC 真实 runner 已验证**：MSVC 19.52.37032 x64 通过上述映射探针/45 CTest/示例/消费者；支持条件 Windows 10 1803+ 动态 API；Windows 原生错误注入测试 `44` 已实际通过。0.3-4 首轮旧 `MapViewOfFileEx` 31 失败已修复并验证。
+- **Step16B 时间后端与平台边界**：Linux libstdc++ 与 Windows MSVC 保留 `std::chrono` tzdb；macOS AppleClang + libc++ 与 Linux Clang + libc++ 按 `<version>`/标准库 `_LIBCPP_VERSION` 编译期选择 POSIX `localtime_r`（不依赖 libc++ 私有 tzdb 宏、不检查 `__clang__` 单独判断），`TimeFormatter` 失败输出定长 23 字节 `INVALID-TIME-VALUE-0000`，Rotating 日期转换失败抛 `LogError` 并保持原文件；POSIX 后端按进程 `TZ`/`tzset()` 语义，可能与 libstdc++ `current_zone()` 不同，不宣称任意 TZ 等价。**真实 runner 未验证（Step16B 未推送）**：macOS arm64/Intel macOS 与 Linux Clang+libc++ 整库 46/46 仍待授权后运行；此前 run `51493027176` 的 mapping probe 通过只证明映射层；本地 test45 是强制 POSIX 副本，不能计为宿主 libc++ 通过；本地 libc++ 头/库缺失仅记录 capability code=21。Intel macOS 4K 页、ARM 其他架构未实测；其他非 Linux/macOS Unix 异步显式不支持（同步日志仍可编译）。
+- **Windows/MSVC 真实 runner 已验证（Step16A 提交；Step16B 未重跑）**：MSVC 19.52.37032 x64 通过映射探针/45 CTest/示例/消费者；支持条件 Windows 10 1803+ 动态 API；原生映射失败注入测试 `44` 已实际通过。Step16B 的 Rotating 失败修复、RAII 守卫、能力探针/消费者校验和 test45（Windows 上跳过 POSIX 用例）仅完成本地代码/桩头/脚本验证，待授权后 Windows runner 重跑确认。
 - **未实测平台的具体限制**：Windows 控制台 ANSI 颜色需要终端支持，`SetThreadDescription` 需 Windows 10 1607+ 且动态解析失败时仅保留 TLS 线程名；Windows 原生双镜像需要 Windows 10 1803+ 的 `VirtualAlloc2`/`MapViewOfFile3`/`UnmapViewOfFileEx`，缺失时明确失败；POSIX `pthread_setname_np` 仅 Linux 分支调用；无 `fsync`/`_commit` 的平台 `sync()` 仅完成 flush 并返回；详见 `docs/COMPATIBILITY.md`。
 
 ---
@@ -474,7 +475,7 @@ auto alog = async_logger<"async", 512 * 1024>() | DefaultPattern {} |
 
 - `LogRecordView.raw_message` / native raw 语义 / 任意 Pattern 的 Pattern-free raw（当前 raw-only skip 仅安全 Pattern + legacy body 兼容）；
 - 运行中动态增删/替换 Sink 或版本化 DispatchPlan（需新建 Runtime）；
-- 新复杂批处理 DSL、跨进程日志消费者、macOS/Clang+libc++ 整库在具备 C++23 chrono tzdb 的 runner 上验证、ARM 其他架构实测；
+- 新复杂批处理 DSL、跨进程日志消费者、macOS/Clang+libc++ 整库真实 runner 验证（Step16B POSIX 后端已实现但未远程运行）、Windows Step16B 重跑、ARM 其他架构实测；
 - 长消息独立拥有路径/可增长公开输出语义（当前保持 1024B 截断 + marker；同步长消息 >1024B 仍可能存在既有分配和二次格式化）；
 - `writev`/`std::ofstream`/`std::println(FILE*,...)` 生产替代（无稳定全面收益与语义证据，不采用）。
 
@@ -484,7 +485,7 @@ auto alog = async_logger<"async", 512 * 1024>() | DefaultPattern {} |
 - 同步长消息探测+回退重复格式化/分配优化（当前保留既有行为，避免改变异常/截断语义）；
 - 长命线程跨多 Core/Runtime 的 TLS 缓存淘汰/上限策略（D1 已解决主要延迟；D2 仅保留设计）；
 - 清理/隔离 `INK_LOG_ASYNC_FORMAT_MODE` 实验分支与 benchmark-only 代码；
-- 跨平台完整 CI（Windows/MSVC、macOS、Clang+libc++、ARM）与固定硬件/频率的最终发布基线复测；
+- 跨平台完整 CI（Windows/MSVC、macOS、Clang+libc++、ARM）与固定硬件/频率的最终发布基线复测（Step16B 已加入必测矩阵门禁与能力/消费者校验，实际远程结果待授权后验证）；
 - 0.2-3 可选设计项（C 跨平台时区证明、B 自定义 formatter 语义政策决策、`flush_interval` 之外行为整理等）未进入 0.2 生产实现。
 
 ---
@@ -493,16 +494,17 @@ auto alog = async_logger<"async", 512 * 1024>() | DefaultPattern {} |
 
 - 发布检查入口：`scripts/verify_release.sh`（所有路径由脚本所在项目根目录推导，不依赖项目外绝对路径；默认构建到 `build/step11-release-check`，可用 `INK_LOG_BUILD_ROOT` 覆盖）。它执行：
   - 单头文件只读生成两次比较 + 仓库 `log.hpp` 逐字节一致性 + SHA-256（过期头负向测试见 0.3-4 记录）；
-  - 正式预处理结果测试钩子符号 0 检查；
+  - 正式预处理结果测试钩子符号 0 检查（含 `ink_log_mapping_test_hook`/`ink_log_rotating_test_hook`/`ink_log_time_test_hook`）；
   - 0.2.0 版本检查、A2/D1 默认宏状态检查（默认开启、8 变体）及两个回滚宏构建检查（24 变体/D1 线性扫描）；
+  - 能力探针（基础程序→`std::format`→实际时间后端，保存各阶段编译/运行日志；POSIX 后端的 chrono tzdb 仅信息记录）；`ci_check.sh`/`verify_release.sh`/`platform_probe.sh`/workflow 对必须能力失败直接失败，不跳过；
   - 独立原生 SPSC 映射探针（`scripts/mapping_probe.sh`，直接编译 `src/memory.hpp`，不依赖 chrono tzdb/std::format/Catch2）+ 负向别名对照（本地记录）；
-  - Release/Debug/ASan+UBSan/TSan 全量 CTest（45 个目标，含 17_pipeline_test 与 44_mapping_failure_test，不排除）；
+  - Release/Debug/ASan+UBSan/TSan 全量 CTest（46 个目标，含 17_pipeline_test、44_mapping_failure_test 与新增 45_posix_time_backend_test；非 POSIX 平台 test45 仅跳过 POSIX 用例，不排除）；
   - Release 示例构建（含 21_rotating_flush_interval）与运行；
   - 模块化头独立 TU 编译/运行；
   - `RotatingFileSink flush_interval=0` 语义测试（test34）显式检查；
-  - `cmake --install` 暂存安装 + 安装后 `<ink_log/log.hpp>` 公开探针 + `find_package(ink_log 0.2 CONFIG REQUIRED)` 消费者构建/运行与版本探针；
+  - `cmake --install` 暂存安装 + 安装后 `<ink_log/log.hpp>` 公开探针 + `find_package(ink_log 0.2 CONFIG REQUIRED)` 消费者构建/运行与版本探针；`scripts/check_consumer_build.py` 校验实际 `CMAKE_BUILD_TYPE`/多配置 `--config` 产物、`ink_log_DIR` 位于安装前缀、编译命令使用安装 include 与 C++23 标准标志、运行输出 `PLATFORM_PROBE_OK`/`mapping_mirrored=1`/与能力探针一致的 `time_backend=`；
   - 测试 39 enabled/disabled、40、42、43、44 映射失败/清理各连续 50 轮（含回滚目标）；`17_pipeline_test` 连续 100 轮；
-  - 若可用则 Clang 公开头编译/运行探针，并记录 libc++ 是否未实测。
+  - 若可用则 Clang 公开头编译/运行探针，并记录 libc++ 是否未实测（本地强制 POSIX test45 不计为 libc++ 实测）。
 - 单头文件生成：`python3 amalgamate.py src/log.hpp -o log.hpp --force`（字节可复现，无时间戳）。
 - 许可：MIT，见 [LICENSE](LICENSE)。版本变更：[CHANGELOG.md](CHANGELOG.md)。版本/兼容策略：[docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)。0.2 最终结果：[docs/STEP11-0.2-4-RESULT.md](docs/STEP11-0.2-4-RESULT.md)。
 - 历史设计笔记归档：[docs/LEGACY-DESIGN-NOTES.md](docs/LEGACY-DESIGN-NOTES.md)（部分内容已被当前实现替代，以本 README/COMPATIBILITY 为准）。
