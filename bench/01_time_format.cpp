@@ -49,7 +49,10 @@ static void bench_format_to_chrono()
 
 // ==========================================
 // 方式3: std::format_to + zoned_time（本地时区）
+// 独立依赖：仅 chrono-tzdb 时间后端可用；Linux/macOS libc++ 的 POSIX
+// localtime_r 后端没有 tzdb API，本对比方法在可选 benchmark 中跳过。
 // ==========================================
+#if INK_LOG_TIME_BACKEND_CHRONO_TZDB
 static void bench_format_to_zoned()
 {
     constexpr int N = 1'000'000;
@@ -68,6 +71,7 @@ static void bench_format_to_zoned()
     auto ms = duration_cast<milliseconds>(end - start).count();
     printf("std::format_to zoned_time : %4lld ms  (%s)\n", ms, buf);
 }
+#endif
 
 // ==========================================
 // 方式4: TimeFormatter UTC（无时区偏移，作为基线）
@@ -116,7 +120,9 @@ int main()
         auto now = system_clock::now();
         TimeFormatter::format_to(buf, now);
         std::format_to(buf, "{:%Y-%m-%d %H:%M:%S}", now);
+#if INK_LOG_TIME_BACKEND_CHRONO_TZDB
         std::format_to(buf, "{:%Y-%m-%d %H:%M:%S}", zoned_time{current_zone(), now});
+#endif
     }
 
     printf("=== 日期时间格式化性能对比 (1,000,000 次) ===\n\n");
@@ -124,7 +130,12 @@ int main()
     bench_time_formatter_utc();
     bench_time_formatter();
     bench_format_to_chrono();
+#if INK_LOG_TIME_BACKEND_CHRONO_TZDB
     bench_format_to_zoned();
+#else
+    printf("std::format_to zoned_time : unavailable on %s backend (skipped independent chrono-tzdb dependency)\n",
+           ink_log_time_detail::backend_name());
+#endif
 
     return 0;
 }
