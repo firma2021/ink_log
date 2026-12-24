@@ -30,8 +30,8 @@ log "compiler_version=$(${CXX_BIN} --version 2>&1 | head -1 || true)"
 log "generator=$(command -v ninja >/dev/null 2>&1 && echo Ninja || echo 'Unix Makefiles')"
 
 if ! CC="${CC_BIN}" CXX="${CXX_BIN}" cmake -S "${PROJECT_ROOT}/scripts/mapping_probe" \
-    -B "${BUILD_ROOT}/probe" "${GEN_ARGS[@]}" -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_CXX_STANDARD=23 "${FLAG_ARGS[@]}" > "${LOG_DIR}/configure.log" 2>&1; then
+    -B "${BUILD_ROOT}/probe" ${GEN_ARGS[@]+"${GEN_ARGS[@]}"} -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_CXX_STANDARD=23 ${FLAG_ARGS[@]+"${FLAG_ARGS[@]}"} > "${LOG_DIR}/configure.log" 2>&1; then
     log "MAPPING_PROBE_COMPILE_FAILURE stage=configure (not a chrono/std::format test)"
     head -50 "${LOG_DIR}/configure.log" >&2 || true
     tail -30 "${LOG_DIR}/configure.log" >&2 || true

@@ -39,7 +39,7 @@ fail() { printf '[release-check] FAILED: %s\n' "$*" >&2; exit 1; }
 configure() {
     local build_dir="$1"
     shift
-    cmake -S "${PROJECT_ROOT}" -B "${build_dir}" "${CMAKE_GENERATOR_ARGS[@]}" "$@"
+    cmake -S "${PROJECT_ROOT}" -B "${build_dir}" ${CMAKE_GENERATOR_ARGS[@]+"${CMAKE_GENERATOR_ARGS[@]}"} "$@"
 }
 
 build() {
@@ -187,14 +187,14 @@ TSAN_DIR="${BUILD_ROOT}/tsan"
 log "configuring/building/Testing Release"
 configure "${REL_DIR}" -DCMAKE_BUILD_TYPE=Release \
     -DINK_LOG_BUILD_TEST=ON -DINK_LOG_BUILD_EXAMPLES=OFF -DINK_LOG_BUILD_BENCH=OFF \
-    "${CATCH2_ARGS[@]}"
+    ${CATCH2_ARGS[@]+"${CATCH2_ARGS[@]}"}
 build "${REL_DIR}"
 run_ctest "${REL_DIR}" "${LOG_DIR}/ctest_release.log"
 
 log "configuring/building/testing Debug"
 configure "${DBG_DIR}" -DCMAKE_BUILD_TYPE=Debug \
     -DINK_LOG_BUILD_TEST=ON -DINK_LOG_BUILD_EXAMPLES=OFF -DINK_LOG_BUILD_BENCH=OFF \
-    "${CATCH2_ARGS[@]}"
+    ${CATCH2_ARGS[@]+"${CATCH2_ARGS[@]}"}
 build "${DBG_DIR}"
 run_ctest "${DBG_DIR}" "${LOG_DIR}/ctest_debug.log"
 
@@ -202,7 +202,7 @@ log "configuring/building/testing ASan+UBSan"
 configure "${ASAN_DIR}" -DCMAKE_BUILD_TYPE=RelWithDebInfo \
     -DINK_LOG_BUILD_TEST=ON -DINK_LOG_BUILD_EXAMPLES=OFF -DINK_LOG_BUILD_BENCH=OFF \
     -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all -g" \
-    "${CATCH2_ARGS[@]}"
+    ${CATCH2_ARGS[@]+"${CATCH2_ARGS[@]}"}
 build "${ASAN_DIR}"
 ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
     ctest --test-dir "${ASAN_DIR}" --output-on-failure --no-tests=error | tee "${LOG_DIR}/ctest_asan_ubsan.log"
@@ -211,7 +211,7 @@ log "configuring/building/testing TSan (full suite, 17_pipeline_test included)"
 configure "${TSAN_DIR}" -DCMAKE_BUILD_TYPE=RelWithDebInfo \
     -DINK_LOG_BUILD_TEST=ON -DINK_LOG_BUILD_EXAMPLES=OFF -DINK_LOG_BUILD_BENCH=OFF \
     -DCMAKE_CXX_FLAGS="-fsanitize=thread -g" \
-    "${CATCH2_ARGS[@]}"
+    ${CATCH2_ARGS[@]+"${CATCH2_ARGS[@]}"}
 build "${TSAN_DIR}"
 TSAN_OPTIONS=halt_on_error=1 ctest --test-dir "${TSAN_DIR}" --output-on-failure --no-tests=error \
     | tee "${LOG_DIR}/ctest_tsan.log"
@@ -330,7 +330,7 @@ add_executable(consumer 20_public_api_probe.cpp)
 target_link_libraries(consumer PRIVATE ink_log::ink_log)
 CMAKE
 cp "${PROJECT_ROOT}/examples/20_public_api_probe.cpp" "${CONSUMER_SRC}/20_public_api_probe.cpp"
-cmake -S "${CONSUMER_SRC}" -B "${CONSUMER_BUILD}" "${CMAKE_GENERATOR_ARGS[@]}" \
+cmake -S "${CONSUMER_SRC}" -B "${CONSUMER_BUILD}" ${CMAKE_GENERATOR_ARGS[@]+"${CMAKE_GENERATOR_ARGS[@]}"} \
     -DCMAKE_PREFIX_PATH="${STAGE_DIR}" > "${LOG_DIR}/consumer_configure.log" 2>&1
 cmake --build "${CONSUMER_BUILD}" --parallel "${JOBS}" > "${LOG_DIR}/consumer_build.log" 2>&1
 "${CONSUMER_BUILD}/consumer" > "${LOG_DIR}/consumer_run.log" 2>&1

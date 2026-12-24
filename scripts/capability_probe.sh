@@ -29,8 +29,8 @@ log "compiler: ${COMPILER_VERSION}"
 log "flags: ${CXX_FLAGS}"
 set +e
 CC="${CC_BIN}" CXX="${CXX_BIN}" cmake -S "${PROJECT_ROOT}/scripts/capability_probe" \
-    -B "${BUILD_ROOT}/probe" "${CMAKE_GEN_ARGS[@]}" -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_CXX_STANDARD=23 "${FLAG_ARGS[@]}" \
+    -B "${BUILD_ROOT}/probe" ${CMAKE_GEN_ARGS[@]+"${CMAKE_GEN_ARGS[@]}"} -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_CXX_STANDARD=23 ${FLAG_ARGS[@]+"${FLAG_ARGS[@]}"} \
     > "${BUILD_ROOT}/logs/configure.log" 2>&1
 CONFIGURE_RC=$?
 set -e

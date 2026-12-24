@@ -44,7 +44,7 @@ configure() {
     local dir="$1"; shift
     local cfglog="${BUILD_ROOT}/logs/configure_$(basename "$dir").log"
     if ! CC="${CC_BIN}" CXX="${CXX_BIN}" cmake -S "${PROJECT_ROOT}" -B "${dir}" \
-        "${CMAKE_GEN_ARGS[@]}" -DCMAKE_CXX_STANDARD=23 "$@" "${CMAKE_FLAG_ARGS[@]}" \
+        ${CMAKE_GEN_ARGS[@]+"${CMAKE_GEN_ARGS[@]}"} -DCMAKE_CXX_STANDARD=23 "$@" ${CMAKE_FLAG_ARGS[@]+"${CMAKE_FLAG_ARGS[@]}"} \
         > "${cfglog}" 2>&1; then
         log "CONFIGURE_FAILURE dir=${dir}"
         head -50 "${cfglog}" >&2 || true
@@ -166,9 +166,9 @@ target_link_libraries(consumer PRIVATE ink_log::ink_log)
 CMAKE
     cp "${PROJECT_ROOT}/examples/22_platform_probe.cpp" "${consumer_src}/22_platform_probe.cpp"
     if ! CC="${CC_BIN}" CXX="${CXX_BIN}" cmake -S "${consumer_src}" -B "${consumer_build}" \
-        "${CMAKE_GEN_ARGS[@]}" -DCMAKE_CXX_STANDARD=23 -DCMAKE_PREFIX_PATH="${stage}" \
+        ${CMAKE_GEN_ARGS[@]+"${CMAKE_GEN_ARGS[@]}"} -DCMAKE_CXX_STANDARD=23 -DCMAKE_PREFIX_PATH="${stage}" \
         -DCMAKE_DISABLE_FIND_PACKAGE_Catch2=TRUE -DINK_LOG_FETCH_CATCH2=OFF \
-        "${CMAKE_FLAG_ARGS[@]}" > "${BUILD_ROOT}/logs/consumer_configure_${name}.log" 2>&1; then
+        ${CMAKE_FLAG_ARGS[@]+"${CMAKE_FLAG_ARGS[@]}"} > "${BUILD_ROOT}/logs/consumer_configure_${name}.log" 2>&1; then
         cat "${BUILD_ROOT}/logs/consumer_configure_${name}.log" >&2 || true
         fail "consumer configure failed (${name})"
     fi
@@ -185,10 +185,10 @@ check_library_only_without_catch2() {
     local dir="${BUILD_ROOT}/library_off"
     log "configuring/installing library-only build with Catch2 isolated/disabled"
     if ! CC="${CC_BIN}" CXX="${CXX_BIN}" cmake -S "${PROJECT_ROOT}" -B "${dir}" \
-        "${CMAKE_GEN_ARGS[@]}" -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_STANDARD=23 \
+        ${CMAKE_GEN_ARGS[@]+"${CMAKE_GEN_ARGS[@]}"} -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_STANDARD=23 \
         -DINK_LOG_BUILD_TEST=OFF -DINK_LOG_BUILD_EXAMPLES=ON -DINK_LOG_BUILD_BENCH=OFF \
         -DINK_LOG_FETCH_CATCH2=OFF -DCMAKE_DISABLE_FIND_PACKAGE_Catch2=TRUE \
-        "${CMAKE_FLAG_ARGS[@]}" > "${BUILD_ROOT}/logs/configure_library_off.log" 2>&1; then
+        ${CMAKE_FLAG_ARGS[@]+"${CMAKE_FLAG_ARGS[@]}"} > "${BUILD_ROOT}/logs/configure_library_off.log" 2>&1; then
         cat "${BUILD_ROOT}/logs/configure_library_off.log" >&2 || true
         fail "library-only configure failed without Catch2"
     fi
@@ -263,7 +263,7 @@ for cfg in Release Debug; do
     log "configure/build/test ${cfg} with pinned Catch2 v${CATCH2_VERSION}"
     configure "${dir}" -DCMAKE_BUILD_TYPE="${cfg}" \
         -DINK_LOG_BUILD_TEST=ON -DINK_LOG_BUILD_EXAMPLES=ON -DINK_LOG_BUILD_BENCH=OFF \
-        "${CATCH2_ARGS[@]}"
+        ${CATCH2_ARGS[@]+"${CATCH2_ARGS[@]}"}
     build_logged "${dir}" "test_${cfg}"
     check_ctest_targets "${dir}" "test_${cfg}"
     ctest --test-dir "${dir}" --output-on-failure --no-tests=error \
