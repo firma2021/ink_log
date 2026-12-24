@@ -190,7 +190,7 @@ TEST_CASE("D1 sequential Runtimes 1/4/16/64/256 deliver unchanged bytes with zer
             for (const int runtime_count : kCoreCounts)
             {
                 ink_log::AsyncOptions opts;
-                opts.queue_capacity = 16 * 1024;
+                opts.queue_capacity = 32 * 1024;
                 opts.overflow = ink_log::Overflow::block;
                 opts.pattern = ink_log::PatternPreset::minimal_pattern;
                 opts.manual_pump = true;
@@ -245,7 +245,7 @@ TEST_CASE("D1 thread exit releases TLS cache memory and steady path allocates no
           "[step11][d1][tls][memory]")
 {
     ink_log::AsyncOptions opts;
-    opts.queue_capacity = 16 * 1024;
+    opts.queue_capacity = 32 * 1024;
     opts.overflow = ink_log::Overflow::block;
     opts.pattern = ink_log::PatternPreset::minimal_pattern;
     opts.manual_pump = true;

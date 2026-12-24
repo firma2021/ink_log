@@ -1211,13 +1211,19 @@ TEST_CASE("0.2 RotatingFileSink write/rotation failure recovery keeps flush_inte
         const auto initial_path = sink.current_file_path();
         REQUIRE(observed_file_size(initial_path) == static_cast<std::size_t>(first.total_len));
 
-        // 只读目录使下一次 write 触发的轮转 open 失败并抛出 LogError。
+        // Deterministic open failure on the next rotation path (works on POSIX and
+        // Windows where directory permissions do not deny file creation).
+#ifdef INK_LOG_ROTATING_TEST_HOOKS
+        ink_log_rotating_test_hook::clear();
+        ink_log_rotating_test_hook::fail_next_open_once();
+#else
         std::filesystem::permissions(dir,
                                      std::filesystem::perms::owner_read |
                                          std::filesystem::perms::owner_exec,
                                      std::filesystem::perm_options::replace,
                                      ec);
         REQUIRE_FALSE(ec);
+#endif
         bool threw = false;
         try
         {
@@ -1228,14 +1234,17 @@ TEST_CASE("0.2 RotatingFileSink write/rotation failure recovery keeps flush_inte
             threw = true;
         }
         REQUIRE(threw);
-
+#ifdef INK_LOG_ROTATING_TEST_HOOKS
+        ink_log_rotating_test_hook::clear();
+#else
         std::filesystem::permissions(dir,
                                      original_perms,
                                      std::filesystem::perm_options::replace,
                                      ec);
         REQUIRE_FALSE(ec);
+#endif
 
-        // 恢复权限后下一次 write 成功，且 interval=0 仍使新内容立即可观察。
+        // Next write succeeds and flush_interval=0 keeps new content observable.
         sink.write(third, nullptr);
         const auto recovered_path = sink.current_file_path();
         REQUIRE(observed_file_size(recovered_path) > 0);

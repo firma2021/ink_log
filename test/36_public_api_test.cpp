@@ -24,7 +24,10 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
-#ifdef __unix__
+#ifdef _WIN32
+    #include <fcntl.h>
+    #include <io.h>
+#elif defined(__unix__)
     #include <unistd.h>
 #endif
 
@@ -315,10 +318,31 @@ private:
 
 std::string capture_stdout(const std::function<void()>& fn)
 {
-#ifndef __unix__
+#ifdef _WIN32
+    std::fflush(stdout);
+    int fds[2] {};
+    REQUIRE(::_pipe(fds, 4096, _O_BINARY) == 0);
+    const int saved = ::_dup(::_fileno(stdout));
+    REQUIRE(saved >= 0);
+    REQUIRE(::_dup2(fds[1], ::_fileno(stdout)) == 0);
+    ::_close(fds[1]);
+
     fn();
-    return {};
-#else
+    std::fflush(stdout);
+    REQUIRE(::_dup2(saved, ::_fileno(stdout)) == 0);
+    ::_close(saved);
+
+    std::string out;
+    char buf[256];
+    for (;;)
+    {
+        const int n = ::_read(fds[0], buf, static_cast<unsigned>(sizeof(buf)));
+        if (n <= 0) { break; }
+        out.append(buf, static_cast<std::size_t>(n));
+    }
+    ::_close(fds[0]);
+    return out;
+#elif defined(__unix__)
     int fds[2];
     REQUIRE(::pipe(fds) == 0);
     const int saved = ::dup(STDOUT_FILENO);
@@ -341,6 +365,9 @@ std::string capture_stdout(const std::function<void()>& fn)
     }
     ::close(fds[0]);
     return out;
+#else
+    fn();
+    return {};
 #endif
 }
 

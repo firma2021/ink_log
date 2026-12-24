@@ -2306,6 +2306,7 @@ private:
     FILE* file;
 };
 
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -2314,6 +2315,36 @@ private:
 #include <format>
 #include <string>
 #include <utility>
+#ifdef INK_LOG_ROTATING_TEST_HOOKS
+namespace ink_log_rotating_test_hook
+{
+inline std::atomic<int> fail_next_open_count {0};
+
+inline bool consume_open_failure() noexcept
+{
+    int expected = fail_next_open_count.load(std::memory_order_relaxed);
+    while (expected > 0)
+    {
+        if (fail_next_open_count.compare_exchange_weak(expected,
+                                                       expected - 1,
+                                                       std::memory_order_relaxed,
+                                                       std::memory_order_relaxed))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline void fail_next_open_once() noexcept
+{
+    fail_next_open_count.store(1, std::memory_order_relaxed);
+}
+
+inline void clear() noexcept { fail_next_open_count.store(0, std::memory_order_relaxed); }
+} // namespace ink_log_rotating_test_hook
+#endif
+
 // ==========================================
 // RotatingFileSink：按大小和日期轮转的文件 Sink
 // ==========================================
@@ -2468,6 +2499,18 @@ private:
         open_file(tp);
     }
 
+    FILE* open_append(const std::filesystem::path& path) noexcept
+    {
+#ifdef INK_LOG_ROTATING_TEST_HOOKS
+        if (ink_log_rotating_test_hook::consume_open_failure())
+        {
+            errno = EACCES;
+            return nullptr;
+        }
+#endif
+        return std::fopen(path.string().c_str(), "ab");
+    }
+
     void open_file(std::chrono::system_clock::time_point tp)
     {
         auto p = generate_filename(rotation_index);
@@ -2479,7 +2522,7 @@ private:
             if (config.max_file_size == 0 || existing_size + 1024 < config.max_file_size)
             {
                 current_path = p;
-                file = std::fopen(current_path.string().c_str(), "ab");
+                file = open_append(current_path);
                 if (file)
                 {
                     written = existing_size;
@@ -2499,7 +2542,7 @@ private:
             if (config.max_file_size == 0 || existing_size + 1024 < config.max_file_size)
             {
                 current_path = p;
-                file = std::fopen(current_path.string().c_str(), "ab");
+                file = open_append(current_path);
                 if (file)
                 {
                     written = existing_size;
@@ -2512,7 +2555,7 @@ private:
         }
 
         current_path = p;
-        file = std::fopen(current_path.string().c_str(), "ab");
+        file = open_append(current_path);
         if (!file)
         {
             throw LogError {std::string {"RotatingFileSink: failed to open file '"} +

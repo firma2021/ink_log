@@ -110,7 +110,10 @@ foreach(source IN LISTS UNIT_TEST_SOURCES)
         set_tests_properties(ink_log.${name} PROPERTIES TIMEOUT 20)
     endif()
     if(source STREQUAL "34_producer_metadata_test.cpp")
-        target_compile_definitions(${name} PRIVATE INK_LOG_ASYNC_TEST_HOOKS)
+        target_compile_definitions(${name} PRIVATE
+            INK_LOG_ASYNC_TEST_HOOKS
+            INK_LOG_ROTATING_TEST_HOOKS
+        )
         set_tests_properties(ink_log.${name} PROPERTIES TIMEOUT 20)
     endif()
     if(source STREQUAL "39_raw_only_skip_test.cpp")

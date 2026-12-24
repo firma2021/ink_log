@@ -124,6 +124,7 @@ HOOK_NAMES=(
     after_idle_poll
     before_idle_wake_load
     ink_log_mapping_test_hook
+    ink_log_rotating_test_hook
 )
 : > "${LOG_DIR}/hook_check.txt"
 for symbol in "${HOOK_NAMES[@]}"; do
