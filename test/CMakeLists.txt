@@ -67,6 +67,7 @@ set(UNIT_TEST_SOURCES
     41_public_api_compile_test.cpp
     42_step11_runtime_optimizations_test.cpp
     43_d1_tls_mru_test.cpp
+    44_mapping_failure_test.cpp
 )
 
 foreach(source IN LISTS UNIT_TEST_SOURCES)
@@ -89,7 +90,12 @@ foreach(source IN LISTS UNIT_TEST_SOURCES)
         set_tests_properties(ink_log.${name} PROPERTIES TIMEOUT 20)
     endif()
     if(source STREQUAL "25_spsc_wrap_test.cpp")
-        set_tests_properties(ink_log.${name} PROPERTIES TIMEOUT 20)
+        target_compile_definitions(${name} PRIVATE INK_LOG_MIRRORED_MAPPING_TEST_HOOKS)
+        set_tests_properties(ink_log.${name} PROPERTIES TIMEOUT 60)
+    endif()
+    if(source STREQUAL "44_mapping_failure_test.cpp")
+        target_compile_definitions(${name} PRIVATE INK_LOG_MIRRORED_MAPPING_TEST_HOOKS)
+        set_tests_properties(ink_log.${name} PROPERTIES TIMEOUT 60)
     endif()
     if(source STREQUAL "26_overflow_policy_test.cpp")
         target_compile_definitions(${name} PRIVATE INK_LOG_ASYNC_TEST_HOOKS)
@@ -188,22 +194,6 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/43_d1_tls_mru_test.cpp")
         COMMAND 43_d1_tls_mru_disabled_test
     )
     set_tests_properties(ink_log.43_d1_tls_mru_disabled_test PROPERTIES TIMEOUT 60)
-endif()
-
-# 强制 shm_open 失败，独立验证普通映射回退路径（仅此目标启用）
-if(UNIX AND NOT APPLE)
-    add_executable(25_spsc_fallback_test 25_spsc_wrap_test.cpp)
-    target_link_libraries(25_spsc_fallback_test PRIVATE
-        ink_log::ink_log
-        Catch2::Catch2WithMain
-    )
-    target_compile_definitions(25_spsc_fallback_test PRIVATE INK_LOG_TEST_FORCED_FALLBACK)
-    target_link_options(25_spsc_fallback_test PRIVATE -Wl,--wrap=shm_open)
-    add_test(
-        NAME ink_log.25_spsc_fallback_test
-        COMMAND 25_spsc_fallback_test
-    )
-    set_tests_properties(ink_log.25_spsc_fallback_test PROPERTIES TIMEOUT 20)
 endif()
 
 # ── 性能基准：Catch2 Benchmark，不注册为 CTest ────────

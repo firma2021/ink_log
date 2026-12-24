@@ -64,6 +64,18 @@ if [[ "${CAPABILITY_ONLY}" == "1" ]]; then
     exit 0
 fi
 
+log "running native SPSC mapping probe"
+if ! CXX="${CXX_BIN}" CC="${CC:-${CXX_BIN}}" \
+    INK_LOG_MAPPING_PROBE_CXX_FLAGS="${CXX_FLAGS}" \
+    INK_LOG_MAPPING_PROBE_BUILD_ROOT="${BUILD_ROOT}/mapping-probe" \
+    "${PROJECT_ROOT}/scripts/mapping_probe.sh" > "${LOG_DIR}/mapping_probe.log" 2>&1; then
+    log "MAPPING_PROBE_FAILURE (native mapping layer; not chrono/std::format)"
+    cat "${LOG_DIR}/mapping_probe.log" >&2 || true
+    exit 1
+fi
+tail -8 "${LOG_DIR}/mapping_probe.log"
+log "mapping probe ok"
+
 cat > "${BUILD_ROOT}/include_only.cpp" <<'CPP'
 #include <ink_log/log.hpp>
 int main() { return 0; }

@@ -10,7 +10,7 @@
 
 当前版本：**0.2.0**（版本唯一来源为 `CMakeLists.txt` 的 `project(ink_log VERSION 0.2.0)`）。
 
-> **验证范围说明（重要）**：0.2.0 的**完整实测**环境仍仅为 **Linux x86_64 + GCC 16.2.1（C++23/libstdc++）**（45 个 CTest 目标、Release/Debug/ASan+UBSan/TSan、示例、模块化、单头文件、安装/消费者）。Clang 23.1.7 + libstdc++ 仅通过安装后公开头编译+运行探针；Windows/MSVC、macOS、ARM、Clang+libc++ 未实测；详见 [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) 与 [docs/STEP11-0.2-4-RESULT.md](docs/STEP11-0.2-4-RESULT.md)。
+> **验证范围说明（重要）**：版本仍为 **0.2.0**。Step16A 已将 SPSC 异步队列改为三端原生双镜像（Linux `shm_open`+`mmap MAP_FIXED`、Windows `VirtualAlloc2`+Placeholder+`MapViewOfFile3`、macOS `mach_vm_allocate`+`mach_vm_remap`），取消普通缓冲区回退。当前**完整实测**为 Linux x86_64（本机 GCC 16.2.1 与 Clang 23.1.7 + libstdc++：Release/Debug/ASan+UBSan/TSan 各 **45/45 CTest**、示例、模块化、单头文件、安装/消费者、独立映射探针与负向别名对照）。Windows/MSVC、macOS/AppleClang、Clang+libc++ 与 ARM 的新原生映射和整库尚未在真实 runner 实测；详见 [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) 与 [docs/STEP16A-WINDOWS-SPSC-RESULT.md](docs/STEP16A-WINDOWS-SPSC-RESULT.md)。
 
 ---
 
@@ -202,7 +202,7 @@ ink_log::Logger async(std::string name);
 | --- | --- | --- | --- |
 | `SyncOptions` | `level` | `LogLevel::info` | 运行时最低级别 |
 | `SyncOptions` | `pattern` | `PatternPreset::default_pattern` | `DefaultPattern`；`minimal_pattern` 为 `LEVEL: message` |
-| `AsyncOptions` / `RuntimeOptions` | `queue_capacity` | `256 * 1024` **字节/生产者线程** | 每个生产者线程的 SPSC 环形缓冲容量（2 的幂归一化）；0 抛 `LogError` |
+| `AsyncOptions` / `RuntimeOptions` | `queue_capacity` | `256 * 1024` **字节/生产者线程** | 每个生产者线程的 SPSC 逻辑容量 `Q`（2 的幂归一化；0 抛 `LogError`）；真实单视图长度 `M = max(Q, 平台粒度)`，双视图占用 `2*M` 虚拟地址、后备 `M` 字节；映射失败抛明确错误，不切换到普通缓冲回退 |
 | `AsyncOptions` | `overflow` | `Overflow::drop` | 满队列 Drop 丢弃并计数；`Overflow::block` 阻塞等待（无法容纳的超大帧抛 `std::length_error`） |
 | `AsyncOptions` | `polling` | `Polling::balanced` | 当前仅支持 `balanced`；其他值抛 `LogError` |
 | `AsyncOptions` | `level` | `LogLevel::info` | 运行时最低级别 |
@@ -447,11 +447,11 @@ auto alog = async_logger<"async", 512 * 1024>() | DefaultPattern {} |
 
 ### 3.12 平台与验证边界
 
-- **已完整实测**：Linux x86_64 + GCC 16.2.1（libstdc++，C++23）：Release/Debug/ASan+UBSan/TSan 全量 **45/45 CTest**（含 `17_pipeline_test`，不排除）、示例构建运行（含 0.2 新增 `21_rotating_flush_interval`）、模块化头、单头文件两次生成 `cmp`、安装/导出/`find_package` 消费者/安装后公开头探针、正式预处理测试钩子符号 0；`39` enabled/disabled、`40`、`42`、`43` 各连续 50 轮，`17_pipeline_test` 100 轮；发布检查脚本连续两次完整通过（原始日志见 `docs/STEP11-0.2-4-RESULT.md`）。
+- **已完整实测（Step16A 基线）**：Linux x86_64（本机 GCC 16.2.1 与 Clang 23.1.7 + libstdc++，C++23）：Release/Debug/ASan+UBSan/TSan 全量 **45/45 CTest**（含 `17_pipeline_test`，不排除；旧 Linux fallback 目标已由三端适用的 `44_mapping_failure_test` 替换）、示例 13–22、模块化头、单头文件只读一致性检查、安装/导出/`find_package` 消费者/安装后公开头探针、正式预处理测试钩子符号 0（含 `ink_log_mapping_test_hook`）；`39` enabled/disabled、`40`、`42`、`43`、`44` 各连续 50 轮（含回滚目标），`17_pipeline_test` 100 轮；独立映射探针 `scripts/mapping_probe.sh` 覆盖 Q=64/4096/65536/262144、双向别名与跨真实 `M` 帧，Linux 本地通过（`page_size=4096`，Q=64→M=4096 等）；见 `docs/STEP16A-WINDOWS-SPSC-RESULT.md`。0.3-4 历史基线见 `docs/STEP11-0.2-4-RESULT.md`/`docs/STEP15-0.3-4-RESULT.md`。
 - **TSan / 惰性物化测试**：`17_pipeline_test` 使用仅在 `INK_LOG_ASYNC_TEST_HOOKS` 下启用的 `on_backend_thread_start` 钩子统计真正启动的后台线程（物化前 0、首次使用后 1），不再读取 `/proc/self/task`；TSan 全量 CTest（含 17）45/45 通过，不排除该测试；不要再用 `/proc/self/task` 绝对线程数作为正式断言。
-- **实际探针通过（非完整测试矩阵）**：Clang 23.1.7 + libstdc++ 对安装后 `<ink_log/log.hpp>`（旧模板+新 Runtime/Logger+单头文件 API）编译并运行通过；未运行 Clang 全套 sanitizer/CTest 矩阵。
-- **仅静态检查/未实测**：Windows/MSVC（`_fwrite_nolock`/`_fflush_nolock`/`_commit`/`_fileno`、`windows.h` `NOMINMAX`、`SetThreadDescription` 动态探测、Windows mapping handle 所有权）未实机编译运行；macOS/其他 POSIX 未实机编译运行；ARM/其他架构未实测；Clang+libc++ 当前无头文件未实测。
-- **未实测平台的具体限制**：Windows 控制台 ANSI 颜色需要终端支持，`SetThreadDescription` 需 Windows 10 1607+ 且动态解析失败时仅保留 TLS 线程名；POSIX `pthread_setname_np` 仅 Linux 分支调用；`shm_open` 镜像映射失败时自动回退非镜像普通映射（Linux 及非 Linux POSIX 单映射回退）；无 `fsync`/`_commit` 的平台 `sync()` 仅完成 flush 并返回；详见 `docs/COMPATIBILITY.md`。
+- **SPSC 原生双镜像与支持条件**：所有成功初始化的异步队列必须有真实双镜像；Linux 使用 `shm_open`+`mmap(MAP_SHARED|MAP_FIXED)`，Windows 使用 `VirtualAlloc2`+`MEM_RESERVE_PLACEHOLDER`+`MEM_PRESERVE_PLACEHOLDER`+`MapViewOfFile3`+`UnmapViewOfFileEx`（Windows 10 1803+ 动态解析，缺失时异步初始化明确失败），macOS 使用 `mach_vm_allocate`+`mach_vm_remap`（目标 `base+M`、`VM_FLAGS_FIXED|VM_FLAGS_OVERWRITE`、`copy=FALSE`）；池化失败不切换到普通缓冲区/堆/跳尾填充。逻辑容量 `Q`（`capacity()`）与视图长度 `M`（`view_length()`）分离，`M=max(Q,平台粒度)`，后备/虚拟成本为 `M`/`2*M`（Windows 粒度常见 64KiB、macOS 页常见 16KiB、Linux 页 4KiB；虚拟地址数不等同常驻物理内存）；不支持异步的其它 Unix 平台会抛明确错误，但同步日志仍可编译使用。
+- **仅静态检查/未实测**：Windows/MSVC（Step16A 新映射、Win10 1803+ API、`/Zc:preprocessor`、控制台/线程/文件 API）与 macOS/AppleClang（Mach VM、POSIX mmap 回退、页大小差异、`process_id`/线程名）新原生映射和整库尚未在真实 runner 实测；Clang+libc++ 真实 runner 仍因缺 C++23 chrono tzdb（code=22）未验证完整库（独立映射探针已先于 chrono 探测配置）；ARM/其他架构未实测。0.3-4 真实 CI 首轮 Windows/MSVC 在修复 `/Zc:preprocessor` 后 244/244 编译成功，但旧 `MapViewOfFileEx` 映射导致 31/44 CTest 失败；Step16A 已替换旧方案，待 Windows runner 重跑确认；macOS job 曾因 runner 容量取消无步骤执行。
+- **未实测平台的具体限制**：Windows 控制台 ANSI 颜色需要终端支持，`SetThreadDescription` 需 Windows 10 1607+ 且动态解析失败时仅保留 TLS 线程名；Windows 原生双镜像需要 Windows 10 1803+ 的 `VirtualAlloc2`/`MapViewOfFile3`/`UnmapViewOfFileEx`，缺失时明确失败；POSIX `pthread_setname_np` 仅 Linux 分支调用；无 `fsync`/`_commit` 的平台 `sync()` 仅完成 flush 并返回；详见 `docs/COMPATIBILITY.md`。
 
 ---
 
@@ -473,7 +473,7 @@ auto alog = async_logger<"async", 512 * 1024>() | DefaultPattern {} |
 
 - `LogRecordView.raw_message` / native raw 语义 / 任意 Pattern 的 Pattern-free raw（当前 raw-only skip 仅安全 Pattern + legacy body 兼容）；
 - 运行中动态增删/替换 Sink 或版本化 DispatchPlan（需新建 Runtime）；
-- 新复杂批处理 DSL、跨进程日志消费者、Windows/macOS 全面原生平台实现；
+- 新复杂批处理 DSL、跨进程日志消费者、Windows/macOS 新原生双镜像与整库的真实 runner 实测验证；
 - 长消息独立拥有路径/可增长公开输出语义（当前保持 1024B 截断 + marker；同步长消息 >1024B 仍可能存在既有分配和二次格式化）；
 - `writev`/`std::ofstream`/`std::println(FILE*,...)` 生产替代（无稳定全面收益与语义证据，不采用）。
 
@@ -491,15 +491,16 @@ auto alog = async_logger<"async", 512 * 1024>() | DefaultPattern {} |
 ## 5. 贡献与发布验证
 
 - 发布检查入口：`scripts/verify_release.sh`（所有路径由脚本所在项目根目录推导，不依赖项目外绝对路径；默认构建到 `build/step11-release-check`，可用 `INK_LOG_BUILD_ROOT` 覆盖）。它执行：
-  - 单头文件重新生成两次 + `cmp` + SHA-256；
+  - 单头文件只读生成两次比较 + 仓库 `log.hpp` 逐字节一致性 + SHA-256（过期头负向测试见 0.3-4 记录）；
   - 正式预处理结果测试钩子符号 0 检查；
   - 0.2.0 版本检查、A2/D1 默认宏状态检查（默认开启、8 变体）及两个回滚宏构建检查（24 变体/D1 线性扫描）；
-  - Release/Debug/ASan+UBSan/TSan 全量 CTest（45 个目标，含 17_pipeline_test，不排除）；
+  - 独立原生 SPSC 映射探针（`scripts/mapping_probe.sh`，直接编译 `src/memory.hpp`，不依赖 chrono tzdb/std::format/Catch2）+ 负向别名对照（本地记录）；
+  - Release/Debug/ASan+UBSan/TSan 全量 CTest（45 个目标，含 17_pipeline_test 与 44_mapping_failure_test，不排除）；
   - Release 示例构建（含 21_rotating_flush_interval）与运行；
   - 模块化头独立 TU 编译/运行；
   - `RotatingFileSink flush_interval=0` 语义测试（test34）显式检查；
   - `cmake --install` 暂存安装 + 安装后 `<ink_log/log.hpp>` 公开探针 + `find_package(ink_log 0.2 CONFIG REQUIRED)` 消费者构建/运行与版本探针；
-  - 测试 39 enabled/disabled、40、42、43 各连续 50 轮（含回滚目标）；`17_pipeline_test` 连续 100 轮；
+  - 测试 39 enabled/disabled、40、42、43、44 映射失败/清理各连续 50 轮（含回滚目标）；`17_pipeline_test` 连续 100 轮；
   - 若可用则 Clang 公开头编译/运行探针，并记录 libc++ 是否未实测。
 - 单头文件生成：`python3 amalgamate.py src/log.hpp -o log.hpp --force`（字节可复现，无时间戳）。
 - 许可：MIT，见 [LICENSE](LICENSE)。版本变更：[CHANGELOG.md](CHANGELOG.md)。版本/兼容策略：[docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)。0.2 最终结果：[docs/STEP11-0.2-4-RESULT.md](docs/STEP11-0.2-4-RESULT.md)。

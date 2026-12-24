@@ -77,7 +77,6 @@ template <typename SinksType = DefaultSinks>
 class AsyncLoggerCore
 {
     using SinksTuple = SinkTuple_t<SinksType>;
-    static_assert(sizeof(DispatchFunction<SinksType>) == SpscRingBuffer::skip_marker_size);
     static constexpr bool kWithEventTime =
         SinkListProducerMetadataTrait<SinksType>::needs_event_time;
     static constexpr bool kWithProducerThread =
@@ -654,10 +653,9 @@ private:
             }
             any_data = true;
 
-            // 镜像模式的 span 可跨越 buffer_end（第二段虚拟映射）；每帧结束后
-            // 将记录指针归一化回第一段视图，保证非平凡闭包始终在同一虚拟地址
-            // 创建与析构，不把对象按字节搬到镜像别名地址。非镜像 span 已在
-            // read_span 中限制在真实连续范围。
+            // 所有成功队列都拥有真实双镜像；span 可跨越 buffer_end（第二段
+            // 虚拟映射）。每帧结束后由 ring 归一化回第一段视图，保证非平凡
+            // 闭包在同一虚拟地址构造/析构，且只析构一次。
             constexpr std::size_t dispatch_fn_size = sizeof(DispatchFunction<SinksType>);
             std::size_t remaining = span.size();
             std::byte* pos = span.data();
@@ -665,7 +663,7 @@ private:
             {
                 if (remaining < dispatch_fn_size)
                 {
-                    // 非镜像尾部不足一个标记头：属于填充，跳过且不计入日志。
+                    // 防御性检查：损坏帧/空尾部不计入日志；正常镜像协议不存在填充。
                     remaining = 0;
                     break;
                 }
@@ -673,7 +671,7 @@ private:
                 std::memcpy(&fptr, pos, dispatch_fn_size);
                 if (fptr == nullptr)
                 {
-                    // 跳尾标记：剩余尾部空间计入读写进度，但不产生日志或刷新语义。
+                    // 防御性检查：正常协议不再发布空分发指针/跳尾标记。
                     remaining = 0;
                     break;
                 }
@@ -723,7 +721,7 @@ private:
                         break;
                     }
                     remaining -= advance;
-                    pos = normalize_span_position(ctx->ring_buf, next);
+                    pos = ctx->ring_buf.normalize_position(next);
                 }
                 catch (const std::exception& e)
                 {
@@ -736,7 +734,7 @@ private:
                         break;
                     }
                     remaining -= frame_size;
-                    pos = normalize_span_position(ctx->ring_buf, pos + frame_size);
+                    pos = ctx->ring_buf.normalize_position(pos + frame_size);
                     continue;
                 }
                 catch (...)
@@ -749,7 +747,7 @@ private:
                         break;
                     }
                     remaining -= frame_size;
-                    pos = normalize_span_position(ctx->ring_buf, pos + frame_size);
+                    pos = ctx->ring_buf.normalize_position(pos + frame_size);
                     continue;
                 }
             }
@@ -789,17 +787,6 @@ private:
         }
 
         return any_data;
-    }
-
-    static std::byte* normalize_span_position(SpscRingBuffer& ring, std::byte* pos) noexcept
-    {
-        auto* end = ring.buffer_end();
-        if (pos >= end)
-        {
-            auto* base = end - ring.capacity();
-            pos = base + static_cast<std::size_t>(pos - end);
-        }
-        return pos;
     }
 
     // 票据使用单调 64 位序号；半区间有符号差保证 64 位回绕仍可正确比较先后。
@@ -996,7 +983,7 @@ private:
                                 break;
                             }
                             remaining -= advance;
-                            pos = normalize_span_position(ctx->ring_buf, next);
+                            pos = ctx->ring_buf.normalize_position(next);
                         }
                         catch (const std::exception& e)
                         {
@@ -1009,7 +996,7 @@ private:
                                 break;
                             }
                             remaining -= frame_size;
-                            pos = normalize_span_position(ctx->ring_buf, pos + frame_size);
+                            pos = ctx->ring_buf.normalize_position(pos + frame_size);
                             continue;
                         }
                         catch (...)
@@ -1023,7 +1010,7 @@ private:
                                 break;
                             }
                             remaining -= frame_size;
-                            pos = normalize_span_position(ctx->ring_buf, pos + frame_size);
+                            pos = ctx->ring_buf.normalize_position(pos + frame_size);
                             continue;
                         }
                     }

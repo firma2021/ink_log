@@ -60,7 +60,7 @@
 | `INK_LOG_ENABLE_LEGACY_RAW_SKIP` | 内部回滚开关（非新公开 API） | 默认 `1`；置 `0` 关闭 legacy raw-only Pattern skip，回到完整 Pattern，验证回滚路径用；Universal Bridge 下由配置期 `allow_legacy_raw_only_skip` 读取 |
 | `INK_LOG_ASYNC_FORMAT_MODE` | 内部基准实验宏 | 默认 `2`（生产）；0/1/3/4 仅用于 `bench/11` 对照，不属于公开 API |
 | `INK_LOG_ASYNC_TEST_HOOKS` | 仅测试编译 | 仅测试目标启用（包含 `on_pattern_format_collect`、`on_backend_thread_start` 等测试钩子）；正式发布单头/预处理必须不出现任何 hook 符号 |
-| `INK_LOG_TEST_FORCED_FALLBACK` | 仅测试编译 | 仅 `25_spsc_fallback_test` 包装 `shm_open` 失败回退验证 |
+| `INK_LOG_MIRRORED_MAPPING_TEST_HOOKS` | 仅测试编译 | 仅 `25_spsc_wrap_test`/`44_mapping_failure_test` 启用：测试专用布局粒度覆盖、平台映射失败点注入与资源计数；正式单头/预处理必须不出现 `ink_log_mapping_test_hook` 符号（`verify_release.sh` 检查为 0） |
 
 C++ 标准要求：**C++23**（`CMAKE_CXX_STANDARD 23`、`CXX_STANDARD_REQUIRED ON`、`CXX_EXTENSIONS OFF`；导出 target 带 `cxx_std_23`）。不使用 GNU 扩展作为公开 API 前提；Linux 线程库通过 `Threads::Threads` 传递。
 
@@ -68,16 +68,22 @@ C++ 标准要求：**C++23**（`CMAKE_CXX_STANDARD 23`、`CXX_STANDARD_REQUIRED 
 
 | 环境 | 状态 | 说明 |
 | --- | --- | --- |
-| Linux x86_64 + GCC 16.2.1 (libstdc++) + C++23（本机） | **完整实测** | 0.3-4：更新后 `ci_check.sh` 覆盖 Release/Debug 各 45/45 CTest（`ctest --no-tests=error`）、示例 13–22、安装/独立消费者、单头文件只读新鲜度检查、固定 Catch2 v3.8.1（隔离系统 Catch2 后 tests ON/OFF 均验证）；另 ASan+UBSan/TSan 各 45/45、39 enabled/disabled + 40/42/43 + 回滚目标 50 轮、17 100 轮、`flush_interval=0` 测试；修复 MSVC `/Zc:preprocessor` 配置后重新配置/构建/CTest 仍 Release/Debug/ASan+UBSan/TSan 各 45/45；见 `docs/STEP15-0.3-4-RESULT.md` |
-| Linux x86_64 + Clang 23.1.7 + libstdc++ + C++23（本机） | **完整实测** | 0.3-4：更新后 `ci_check.sh` 覆盖 Release/Debug 各 45/45 CTest、示例 13–22、安装/消费者、单头文件、固定 Catch2、平台/回滚探针；ASan+UBSan/TSan 各 45/45（测试分配器替换在 sanitizer 下按既有策略 SKIP）；MSVC 配置修复后重新配置/构建/CTest 仍四套各 45/45；见 `docs/STEP15-0.3-4-RESULT.md` |
-| GitHub Actions Ubuntu GCC 15.2.0（libstdc++）/ Ubuntu Clang 21.1.8（libstdc++）/ Ubuntu GCC sanitizers | **真实 runner 首轮通过** | `ubuntu-gcc` Release/Debug 各 45/45 CTest、示例 13–22、单头文件、安装/消费者、平台探针通过；`ubuntu-clang` 同上通过；`ubuntu-gcc-sanitizers` ASan+UBSan 45/45、TSan 45/45；用户提供结果（无 run URL/revision）；见 `docs/STEP15-0.3-4-RESULT.md` §2.3.2 |
-| Linux x86_64 + Clang + libc++ | **未验证/工具链能力不足（不计通过）** | 本机 Clang 23.1.7 缺 libc++ C++23 头/库（能力探针 code=21 `missing-stdlib-or-compiler-support`）；真实 Ubuntu runner Clang 21.1.8 + libc++ 返回 code=22 `missing-chrono-tzdb-api-current_zone`，正式构建/测试/安装被跳过；workflow 已输出 `::warning` + `GITHUB_STEP_SUMMARY`“NOT VERIFIED”，不得写成 libc++ 通过 |
-| Windows / MSVC | **真实 runner 首轮失败；已修复配置，待重跑** | GitHub `windows-msvc`（MSVC 19.52.37032）：configure 与 Catch2 v3.8.1 准备正常；Release 构建到 `examples/1_quick_start.cpp` 因 MSVC 旧预处理器不支持 `__VA_OPT__` 失败（`C5109`/`C2146`/`C2672`/`C3861`），未进入 CTest/Debug/安装/探针。已在 `ink_log::ink_log` 增加 `$<$<CXX_COMPILER_ID:MSVC>:/Zc:preprocessor>` INTERFACE 选项（测试/示例/安装消费者自动继承；手写 `cl` 编译需自行加）；本地安装导出/消费者/回归另验证，Windows runner 尚未重跑，所有 Windows 运行时/映射/控制台/线程名仍待实测 |
-| macOS / AppleClang + libc++ | **未实测（runner 取消，无任何步骤执行）** | GitHub `macos-appleclang` 首轮等待 hosted runner 约 15 分钟后因容量限制 cancelled，零步骤/无产物；静态审计非 Linux POSIX `mmap`/`munmap`、`fsync`/`fileno`/`isatty`、`pthread_setname_np` API 差异（当前仅 Linux 调用，macOS 仅 TLS 线程名）、POSIX `process_id()`、chrono tzdb/format 能力；需重跑 |
-| ARM/其他架构 | **未实测** | 无交叉编译器/实机；无平台特定 SIMD 依赖假设未验证 |
+| Linux x86_64 + GCC 16.2.1 (libstdc++) + C++23（本机） | **完整实测（含 Step16A 原生双镜像）** | Step16A：`scripts/mapping_probe.sh` 独立探针（直接编译 `src/memory.hpp`，Q=64/4096/65536/262144）输出 page=4096/M=4096 等、`is_mirrored=1 alias_ok=1 cross_tail_ok=1`；`26_spsc_wrap_test` 扩展容量/边界/别名/跨 M 帧/非平凡闭包/并发首次映射；`44_mapping_failure_test` 覆盖 6 个 Linux 失败点与资源计数归零、惰性异常不产生 Drop/半注册、并发首用成功；`verify_release.sh`（CXX=g++) Release/Debug/ASan+UBSan/TSan 各 45/45、示例 13–22、模块化、安装/消费者、单头文件、钩子符号 0、关键测试 50 轮（含 44）与 17 100 轮全通过；`ci_check.sh`（CXX=g++）Release/Debug 各 45/45、示例、安装/消费者、库-only、平台/映射探针通过；未测性能收益不宣称。见 `docs/STEP16A-WINDOWS-SPSC-RESULT.md` |
+| Linux x86_64 + Clang 23.1.7 + libstdc++ + C++23（本机） | **完整实测（含 Step16A 原生双镜像）** | Step16A：`mapping_probe.sh` 独立探针通过（page=4096 等）；`verify_release.sh`（CXX=clang++）Release/Debug/ASan+UBSan/TSan 各 45/45、示例/安装/消费者/探针/单头文件/50 轮/17 100 轮通过；`ci_check.sh` Release/Debug 各 45/45、示例、安装/消费者、平台/映射探针通过；测试分配器替换在 sanitizer 下按既有策略 SKIP。见 `docs/STEP16A-WINDOWS-SPSC-RESULT.md` |
+| GitHub Actions Ubuntu GCC 15.2.0 / Ubuntu Clang 21.1.8 / Ubuntu GCC sanitizers | **0.3-4 基线通过；Step16A 尚未推送重跑** | 0.3-4 首轮（run 51391066863）：Release/Debug 各 45/45、ASan+UBSan 45/45、TSan 45/45、示例/单头文件/安装消费者通过（当时尚无 44 新测试；Step16A 后总数仍 45）。Step16A 新原生双镜像代码仅在本地 Linux 验证；workflow 已新增独立 `scripts/mapping_probe.sh` 步骤（在所有 job 的能力/chrono 检查前），未获本轮推送授权，故无新 runner 结果；见 `docs/STEP15-0.3-4-RESULT.md` 与 `docs/STEP16A-WINDOWS-SPSC-RESULT.md` |
+| Linux x86_64 + Clang + libc++ | **未验证/工具链能力不足（不计通过）** | 0.3-4 真实 Ubuntu runner Clang 21.1.8 + libc++ 返回 code=22 `missing-chrono-tzdb-api-current_zone`；Step16A 已将映射探针独立于 chrono/std::format（直接编译 `src/memory.hpp`），并在 libc++ job 能力探测前执行，但本机/本轮均未运行该 runner，仍不得写成 libc++ 通过 |
+| Windows / MSVC | **Step16A 原生映射已实现；真实 runner 尚未验证新版** | 0.3-4 首轮：`/Zc:preprocessor` 修复后 Release 244/244 目标构建成功，CTest 13/44 通过、31 个异步/映射用例因旧 `MapViewOfFileEx` 方案失败（当时无原生错误码）。Step16A 已删除 `VirtualAlloc(MEM_RESERVE)`+`MapViewOfFileEx` 旧路径，改为动态解析 `VirtualAlloc2`/`MapViewOfFile3`/`UnmapViewOfFileEx`（要求 Windows 10 1803+；KernelBase/kernel32/api-ms-win-core-memory-l1-1-6）并使用 `MEM_RESERVE_PLACEHOLDER`/`MEM_PRESERVE_PLACEHOLDER`/`MEM_REPLACE_PLACEHOLDER`，失败保存 `GetLastError()` 并按占位符/视图真实所有权清理；映射探针及 44 测试代码覆盖 Windows 失败点。Windows 真机编译/运行/资源清理/映射/31 失败转通过仍需重跑验证；不保留普通缓冲回退 |
+| macOS / AppleClang + libc++ | **Step16A 原生映射已实现；真实 runner 未取得** | Step16A 已使用 `mach_vm_allocate`（`VM_FLAGS_ANYWHERE`）分配 `2*M`、`mach_vm_remap`（目标 `base+M`、mask=0、`VM_FLAGS_FIXED|VM_FLAGS_OVERWRITE`、copy=FALSE）建立第二视图、`mach_vm_deallocate` 按真实区间清理；运行时 `sysconf(_SC_PAGESIZE)` 支持 Intel/Apple Silicon 页差异（不写死 4K/16K）；映射探针独立于 chrono 可在 runner 上先行运行。0.3-4 首轮 macOS job 因 runner 容量取消零步骤执行；Step16A 本轮未推送，macOS 原生映射与整库未实测 |
+| 其他非 Linux/macOS Unix | **显式不支持异步（不编译普通队列）** | 普通单映射回退已删除；此类平台构造异步队列会抛明确 `MirroredMemoryMapping[platform=unsupported ...]` 错误；仅同步日志用户仍可包含头文件/使用同步 API（不强制编译失败） |
+| ARM/其他架构 | **未实测** | 无交叉编译器/实机；Linux ARM64/macOS Apple Silicon 页大小逻辑均为运行时读取设计但未在该架构实跑 |
 
-构建/测试依赖边界（0.3-4）：Catch2 v3.8.1 仅在 `INK_LOG_BUILD_TEST=ON` 时通过 `INK_LOG_FETCH_CATCH2=ON`/`INK_LOG_CATCH2_SOURCE_DIR` 或系统 `find_package(Catch2 3 REQUIRED)` 使用；默认库用户、仅安装、独立 `find_package(ink_log 0.2 CONFIG REQUIRED)` 消费者不查找/下载 Catch2，安装导出不引用 Catch2。`log.hpp` 由 `scripts/check_single_header.py` 在配置前只读生成两次并逐字节比较仓库文件（固定 UTF-8/LF；`.gitattributes` 固定换行策略），过期头文件直接失败并打印更新命令。MSVC 消费者：通过 `ink_log::ink_log` 自动获得 `/Zc:preprocessor`；不通过 CMake 直接调用 `cl` 时需手动提供该选项（`src/macros.hpp` 的 `__VA_OPT__` 日志宏依赖标准预处理器）。
-**事实边界**：当前完整验证在 Linux x86_64（本机 GCC 16.2.1/Clang 23.1.7 + libstdc++；CI G++ 15.2.0/Clang 21.1.8 + libstdc++ 及 G++ sanitizer）；真实 CI 首轮 Windows/MSVC 失败（修复待重跑），macOS 无 runner 结果，Clang+libc++ 能力不足未验证，ARM 未实测；除上述实测/探针外不要宣称平台验证通过。`17_pipeline_test` 使用 `INK_LOG_ASYNC_TEST_HOOKS` 下的 `on_backend_thread_start` 钩子（物化前 0、首次使用后 1），删除 `/proc/self/task` 统计；TSan 全量套件（含 17）必须全部通过，不再排除该测试。
+构建/测试依赖边界（0.3-4/Step16A）：Catch2 v3.8.1 仅在 `INK_LOG_BUILD_TEST=ON` 时通过 `INK_LOG_FETCH_CATCH2=ON`/`INK_LOG_CATCH2_SOURCE_DIR` 或系统 `find_package(Catch2 3 REQUIRED)` 使用；默认库用户、仅安装、独立 `find_package(ink_log 0.2 CONFIG REQUIRED)` 消费者不查找/下载 Catch2，安装导出不引用 Catch2。`log.hpp` 由 `scripts/check_single_header.py` 在配置前只读生成两次并逐字节比较仓库文件（固定 UTF-8/LF；`.gitattributes` 固定换行策略），过期头文件直接失败并打印更新命令。MSVC 消费者：通过 `ink_log::ink_log` 自动获得 `/Zc:preprocessor`；不通过 CMake 直接调用 `cl` 时需手动提供该选项（`src/macros.hpp` 的 `__VA_OPT__` 日志宏依赖标准预处理器）。
+
+**Step16A 映射语义与资源成本（不宣称未实测性能收益）**：
+- 逻辑队列容量 `Q = SpscRingBuffer::capacity()`（按 2 的幂归一化）；真实单视图长度 `M = max(Q, G)`，`G` 为平台粒度：Linux/macOS 运行时 `sysconf(_SC_PAGESIZE)`（本地 Linux 4096；macOS 按实际 Intel 4K/Apple Silicon 16K 读取），Windows `GetSystemInfo().dwAllocationGranularity`（通常 65536）并校验与 `dwPageSize` 兼容。底层 `MirroredMemoryMapping::view_length()/capacity()` 暴露真实 `M`；`SpscRingBuffer::buffer_end()` 是首段终点 `base+M`；`normalize_position()` 用 `M` 归一化。
+- 两个相邻可读写视图 `[base, base+M)` 与 `[base+M, base+2*M)` 别名到同一份后备存储；后备存储/提交大小至少为 `M`（Linux `ftruncate(M)`；Windows section 大小 `M`；macOS `mach_vm_allocate 2*M` 后 remap 第二视图），虚拟地址保留区间为 `2*M`。虚拟地址数不等同于常驻物理内存；Linux 保留 `MAP_POPULATE` 既有路径。示例成本：Linux `G=4096` 时 `Q=64 → M=4096`（后备 4 KiB、虚拟 8 KiB）；Windows `G=65536` 时 `Q=64..65536 → M=65536`（后备 64 KiB、虚拟 128 KiB）；macOS `G=16384` 时 `Q=4096 → M=16384`（后备 16 KiB、虚拟 32 KiB）。具体 Windows/macOS 页/粒度按目标机运行时为准。
+- 任何成功异步队列必须真实双镜像；创建/预留/拆分/视图映射失败立即抛出包含平台、失败 API、`Q`、`M` 和原始错误（Linux `errno=` / Windows `winerror=` / macOS `kr=`）的异常，清理已获取资源，不切换到普通缓冲区/堆/跳尾填充；不支持平台异步初始化显式失败，同步日志仍独立可用。原 Linux `25_spsc_fallback_test` 已替换为三端适用的 `44_mapping_failure_test`（总 CTest 目标仍 45）。
+**事实边界**：Step16A 当前完整验证在 Linux x86_64（本机 GCC 16.2.1/Clang 23.1.7 + libstdc++，Release/Debug/ASan+UBSan/TSan 各 45/45、示例/安装/消费者/独立映射探针/负向别名对照）；Windows/MSVC、macOS/AppleClang、Clang+libc++、ARM 的新原生映射和整库未在真实 runner 实测（0.3-4 基线 Ubuntu 结果仅属旧代码）；除上述实测/探针外不要宣称平台验证通过。`17_pipeline_test` 使用 `INK_LOG_ASYNC_TEST_HOOKS` 下的 `on_backend_thread_start` 钩子（物化前 0、首次使用后 1），删除 `/proc/self/task` 统计；TSan 全量套件（含 17）必须全部通过，不再排除该测试。
 
 ## 5. 已知行为/成本与未实现项
 
@@ -89,7 +95,8 @@ C++ 标准要求：**C++23**（`CMAKE_CXX_STANDARD 23`、`CXX_STANDARD_REQUIRED 
 - `flush()`（用户态缓冲刷新）与 `sync()`（Sink sync/持久化）语义区分、ManualPump、stop/poll/Block/Drop；
 - `RotatingFileSink::Config::flush_interval == 0` 每次 write 后自动 flush、`>0` 按间隔自动 flush（同步/异步/ManualPump/flush/sync/轮转/异常恢复可见性测试覆盖）；
 - 单头文件安装/导出/消费探测；正式预处理测试钩子符号 0；
-- 0.3-4 可复现构建：只读单头文件新鲜度检查（含过期负向测试）、固定 Catch2 v3.8.1 准备脚本/CMake FetchContent 隔离（tests OFF/ON 均验证）、平台临时目录唯一子路径迁移（test/examples 无硬编码 `/tmp/`）、独立能力探针（区分缺工具链/缺 stdlib format/缺 chrono tzdb/运行时缺 tzdata）、Linux GCC/Clang libstdc++ 完整 CI 本地及真实 Ubuntu runner 通过；真实 CI Windows/MSVC 首轮失败已加 `/Zc:preprocessor` 修复待重跑、macOS runner 取消未实测、Clang+libc++ 能力不足 code=22 未验证。
+- 0.3-4 可复现构建：只读单头文件新鲜度检查（含过期负向测试）、固定 Catch2 v3.8.1 准备脚本/CMake FetchContent 隔离（tests OFF/ON 均验证）、平台临时目录唯一子路径迁移（test/examples 无硬编码 `/tmp/`）、独立能力探针（区分缺工具链/缺 stdlib format/缺 chrono tzdb/运行时缺 tzdata）、Linux GCC/Clang libstdc++ 完整 CI 本地及真实 Ubuntu runner 通过；
+- Step16A 原生双镜像 SPSC：Linux `shm_open`+`mmap(MAP_FIXED)`、Windows `VirtualAlloc2`+占位符+`MapViewOfFile3`、macOS `mach_vm_allocate`+`mach_vm_remap`；逻辑容量 `Q` 与单视图长度 `M` 分离（`Q<=M`，`M` 由平台粒度决定），删除普通单映射回退/跳尾标记/尾部填充/非镜像热路径分支；统一 `SpscRingBuffer` 读写算法与 `normalize_position()`；独立映射探针（三端 CI 前置步骤）；测试 07/25/26 扩展容量矩阵、双向别名、跨真实 M 帧、非平凡闭包、并发首次映射；44 映射失败/资源清理/惰性异常/并发测试；本地 Linux 全量验证通过，Windows/macOS 实际 runner 验证待重跑。
 
 ### 已接受成本
 - 公开 API 相对旧 API 的每条约 **+8–20ns** 前端/同步包装开销，稳态零分配；`sync()` 控制路径多约 1–2µs；Runtime 构造约 16–17µs/11 次一次性分配；Logger 句柄约 60ns、0 alloc；
@@ -97,6 +104,7 @@ C++ 标准要求：**C++23**（`CMAKE_CXX_STANDARD 23`、`CXX_STANDARD_REQUIRED 
 - 同步 >1024B 长消息保留既有探测+回退 `std::format`/`std::vformat` 的分配（8KiB/64KiB 旧/新均 1 alloc/msg 既有行为）与二次格式化语义；
 - RotatingFileSink 每条日期/时区转换成本（当前保持语义，未实现日期缓存）；
 - D1 新增 16B/线程/模板静态 TLS 快速槽；长命线程跨多 Core/Runtime 的 `entries` vector 残留仍只随线程退出释放（靠单调 `core_id` 防误命中；D2 仅保留设计）；
+- Step16A 小容量队列后备/虚拟地址成本：`M = max(Q, G)`（Windows G=64KiB、macOS 常见 16KiB、Linux 4KiB），每个成功队列占用 `2*M` 虚拟地址和至少 `M` 后备存储；`Q=64` 不再使用 64B 后备而是最小 `M`；热路径不增加系统调用/锁/动态分配/取模，但每对象增加 `view_length_` 字段并保留双视图镜像映射；无实测跨平台性能收益结论。
 - Windows/macOS/其他平台与 Clang+libc++ 未完整实测的成本/风险边界同第 4 节。
 
 ### 尚未实现（明确未承诺）
@@ -104,7 +112,7 @@ C++ 标准要求：**C++23**（`CMAKE_CXX_STANDARD 23`、`CXX_STANDARD_REQUIRED 
 - 运行中动态 Sink 增删/替换、版本化 DispatchPlan（需新建 Runtime）；
 - RotatingFileSink 日期/时区缓存（0.2 不实现，仅保留设计与基准）；
 - 同步长消息单遍/增长缓冲优化（会改变 formatter 调用次数/异常等语义，0.2 不实现）；
-- 新复杂批处理 DSL、跨进程日志消费者、原生 Windows/macOS 全面平台实现与实测；
+- 新复杂批处理 DSL、跨进程日志消费者、Windows/macOS 新原生映射和整库的真实 runner 验证（代码已实现但尚未实测）；
 - 长消息独立拥有路径/可增长公开输出语义（现保持 1024B 截断策略）；
 - `std::println`/`writev`/`ofstream` 生产替代（无稳定全面收益证据，不采用）；
 - 实验格式化模式清理/长命 TLS 淘汰（D2）等独立设计/评审（见 0.2-3/Step11 后续文档，未实施）。

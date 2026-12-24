@@ -108,6 +108,7 @@ check_ctest_targets() {
     "41_public_api_compile_test"
     "42_step11_runtime_optimizations_test"
     "43_d1_tls_mru_test"
+    "44_mapping_failure_test"
     "39_raw_only_skip_disabled_test"
     "39_raw_only_skip_universal_disabled_test"
     "42_step11_universal_bridge_disabled_test"
@@ -116,13 +117,8 @@ check_ctest_targets() {
     for t in "${required[@]}"; do
         grep -Fq "ink_log.${t}" "${list_log}.lf" || fail "missing required CTest target ink_log.${t} in ${name}"
     done
-    if [[ "$(uname -s 2>/dev/null || echo unknown)" == "Linux" ]]; then
-        grep -Fq "ink_log.25_spsc_fallback_test" "${list_log}.lf" \
-            || fail "missing Linux fallback target ink_log.25_spsc_fallback_test"
-    else
-        if grep -Fq "ink_log.25_spsc_fallback_test" "${list_log}.lf"; then
-            fail "unexpected Linux-only fallback target ink_log.25_spsc_fallback_test on this platform"
-        fi
+    if grep -Fq "ink_log.25_spsc_fallback_test" "${list_log}.lf"; then
+        fail "obsolete fallback target ink_log.25_spsc_fallback_test still registered on this platform"
     fi
     log "ctest -N inventory (${name}): $(grep -c 'Test[[:space:]]*#' "${list_log}.lf" || true) tests"
 }
@@ -225,6 +221,16 @@ if ! "${PYTHON_BIN}" scripts/check_single_header.py --expected-out "${BUILD_ROOT
     fail "single header check failed before configure"
 fi
 cat "${BUILD_ROOT}/logs/single_header_check.log"
+
+# 1.5) 独立原生 SPSC 映射探针（直接编译 src/memory.hpp；不依赖 Catch2/std::format/tzdb）
+log "running native SPSC mapping probe"
+if ! CXX="${CXX_BIN}" CC="${CC_BIN}" INK_LOG_MAPPING_PROBE_CXX_FLAGS="${CXX_FLAGS}" \
+    INK_LOG_MAPPING_PROBE_BUILD_ROOT="${BUILD_ROOT}/mapping-probe" \
+    "${PROJECT_ROOT}/scripts/mapping_probe.sh" > "${BUILD_ROOT}/logs/mapping_probe.log" 2>&1; then
+    cat "${BUILD_ROOT}/logs/mapping_probe.log" >&2 || true
+    fail "native SPSC mapping probe failed (before Catch2/capability/full build)"
+fi
+cat "${BUILD_ROOT}/logs/mapping_probe.log"
 
 # 2) 固定 Catch2 v3 准备（仅测试 ON 使用；库-only/消费者不触发）
 if [[ "${CATCH2_PROVIDER}" == "pinned-fetch" ]]; then

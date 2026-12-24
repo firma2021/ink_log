@@ -209,6 +209,12 @@ TEST_CASE("Block rejects an oversized frame and delivers the next message",
 TEST_CASE("Block rejects oversize for post_formatted and delivers next message",
           "[async][policy][block][overflow][plain]")
 {
+    {
+        SpscRingBuffer probe(64);
+        REQUIRE(probe.is_mirrored());
+        REQUIRE(probe.capacity() == 64);
+        REQUIRE(probe.view_length() > probe.capacity());
+    }
     PolicyState state;
     {
         auto logger = async_logger<"plain_block_overflow", 64, QueueFullPolicy::Block>() |
@@ -406,6 +412,12 @@ TEST_CASE("Manual core flush_all reports pure oversized drop",
 TEST_CASE("Drop post_formatted oversized frame is observable before later success",
           "[async][policy][drop][overflow][plain]")
 {
+    {
+        SpscRingBuffer probe(64);
+        REQUIRE(probe.is_mirrored());
+        REQUIRE(probe.capacity() == 64);
+        REQUIRE(probe.view_length() > probe.capacity());
+    }
     PolicyState state;
     {
         auto logger = async_logger<"plain_drop_overflow", 64>() | MinimalPattern {} |

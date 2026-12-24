@@ -3703,16 +3703,22 @@ void dispatch_all_sinks_sync(Tuple& sinks,
                sinks);
 }
 
+#include <algorithm>
 #include <atomic>
 #include <bit>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <limits>
 #include <memory>
 #include <span>
 #include <stdexcept>
+#include <string>
+#include <string_view>
+#include <system_error>
 #include <thread>
 #include <utility>
 #ifdef _WIN32
@@ -3723,12 +3729,23 @@ void dispatch_all_sinks_sync(Tuple& sinks,
         #define WIN32_LEAN_AND_MEAN
     #endif
     #include <windows.h>
-#elif defined(__linux__) || defined(__APPLE__) || defined(__unix__)
-    #include <sys/mman.h>
+#elif defined(__APPLE__)
+    #include <mach/error.h>
+    #include <mach/mach.h>
+    #include <mach/mach_vm.h>
+    #include <mach/vm_inherit.h>
+    #include <mach/vm_prot.h>
+    #include <mach/vm_statistics.h>
+    #include <sys/types.h>
     #include <unistd.h>
-    #ifdef __linux__
-        #include <fcntl.h>
-    #endif
+#elif defined(__linux__)
+    #include <fcntl.h>
+    #include <sys/mman.h>
+    #include <sys/types.h>
+    #include <unistd.h>
+#elif defined(__unix__)
+    #include <sys/types.h>
+    #include <unistd.h>
 #endif
 #ifdef INK_LOG_ASYNC_TEST_HOOKS
 namespace ink_log_test_hook
@@ -3749,6 +3766,194 @@ inline void invoke(std::atomic<void (*)()>& hook) noexcept
 }
 } // namespace ink_log_test_hook
 #endif
+#ifdef INK_LOG_MIRRORED_MAPPING_TEST_HOOKS
+namespace ink_log_mapping_test_hook
+{
+enum class FailurePoint : int
+{
+    none = 0,
+    linux_shm_open,
+    linux_shm_unlink,
+    linux_ftruncate,
+    linux_reserve,
+    linux_map_primary,
+    linux_map_mirror,
+    win_reserve,
+    win_split,
+    win_create_section,
+    win_map_first,
+    win_map_second,
+    mac_allocate,
+    mac_remap,
+};
+
+inline std::atomic<int> failure_point {static_cast<int>(FailurePoint::none)};
+inline std::atomic<std::size_t> granularity_override {0};
+inline std::atomic<long long> live_resources {0};
+inline std::atomic<long long> acquired_resources {0};
+inline std::atomic<long long> released_resources {0};
+
+inline bool should_fail(FailurePoint point) noexcept
+{
+    return failure_point.load(std::memory_order_relaxed) == static_cast<int>(point);
+}
+inline void set_failure(FailurePoint point) noexcept
+{
+    failure_point.store(static_cast<int>(point), std::memory_order_relaxed);
+}
+inline void clear_failure() noexcept
+{
+    failure_point.store(static_cast<int>(FailurePoint::none), std::memory_order_relaxed);
+}
+inline void set_granularity_override(std::size_t value) noexcept
+{
+    granularity_override.store(value, std::memory_order_relaxed);
+}
+inline void clear_granularity_override() noexcept
+{
+    granularity_override.store(0, std::memory_order_relaxed);
+}
+inline long long live() noexcept { return live_resources.load(std::memory_order_relaxed); }
+inline long long acquired() noexcept
+{
+    return acquired_resources.load(std::memory_order_relaxed);
+}
+inline long long released() noexcept
+{
+    return released_resources.load(std::memory_order_relaxed);
+}
+inline void reset_stats() noexcept
+{
+    acquired_resources.store(0, std::memory_order_relaxed);
+    released_resources.store(0, std::memory_order_relaxed);
+}
+inline void acquire_resource() noexcept
+{
+    live_resources.fetch_add(1, std::memory_order_relaxed);
+    acquired_resources.fetch_add(1, std::memory_order_relaxed);
+}
+inline void release_resource() noexcept
+{
+    live_resources.fetch_sub(1, std::memory_order_relaxed);
+    released_resources.fetch_add(1, std::memory_order_relaxed);
+}
+} // namespace ink_log_mapping_test_hook
+    #define INK_LOG_MAPPING_TEST_FAIL(point) \
+        ::ink_log_mapping_test_hook::should_fail(::ink_log_mapping_test_hook::FailurePoint::point)
+    #define INK_LOG_MAPPING_TEST_OVERRIDE() \
+        ::ink_log_mapping_test_hook::granularity_override.load(std::memory_order_relaxed)
+    #define INK_LOG_MAPPING_TEST_ACQUIRE() ::ink_log_mapping_test_hook::acquire_resource()
+    #define INK_LOG_MAPPING_TEST_RELEASE() ::ink_log_mapping_test_hook::release_resource()
+#else
+    #define INK_LOG_MAPPING_TEST_FAIL(point) false
+    #define INK_LOG_MAPPING_TEST_OVERRIDE() std::size_t {0}
+    #define INK_LOG_MAPPING_TEST_ACQUIRE() ((void)0)
+    #define INK_LOG_MAPPING_TEST_RELEASE() ((void)0)
+#endif
+
+namespace ink_log_mapping_detail
+{
+inline constexpr bool is_power_of_two(std::size_t value) noexcept
+{
+    return value != 0 && (value & (value - 1)) == 0;
+}
+
+inline const char* platform_name() noexcept
+{
+#if defined(_WIN32)
+    return "Windows";
+#elif defined(__APPLE__)
+    return "macOS";
+#elif defined(__linux__)
+    return "Linux";
+#else
+    return "unsupported";
+#endif
+}
+
+inline std::string format_error(const char* platform,
+                                const char* api,
+                                std::size_t q,
+                                std::size_t m,
+                                std::string_view detail)
+{
+    std::string text = "MirroredMemoryMapping[platform=";
+    text += platform;
+    text += " api=";
+    text += api;
+    text += " Q=";
+    text += std::to_string(q);
+    text += " M=";
+    text += std::to_string(m);
+    text += " ";
+    text += detail;
+    text += "]";
+    return text;
+}
+
+inline std::string native_error(const char* label, int code)
+{
+    std::string text = std::string(label) + "=" + std::to_string(code);
+    const auto message = std::error_code(code, std::generic_category()).message();
+    if (!message.empty())
+    {
+        text += " (";
+        text += message;
+        text += ")";
+    }
+    return text;
+}
+
+#if defined(_WIN32)
+inline std::string native_error_win(DWORD code)
+{
+    std::string text = "winerror=" + std::to_string(static_cast<unsigned long>(code));
+    const auto message = std::error_code(static_cast<int>(code), std::system_category()).message();
+    if (!message.empty())
+    {
+        text += " (";
+        text += message;
+        text += ")";
+    }
+    return text;
+}
+    #ifndef MEM_RESERVE_PLACEHOLDER
+        // Windows 10 1803 SDK identifier (memoryapi.h); kept here so a slightly older
+        // SDK still compiles while runtime API availability is checked dynamically.
+        constexpr ULONG mem_reserve_placeholder = 0x40000000u;
+    #else
+        constexpr ULONG mem_reserve_placeholder = MEM_RESERVE_PLACEHOLDER;
+    #endif
+    #ifndef MEM_REPLACE_PLACEHOLDER
+        constexpr ULONG mem_replace_placeholder = 0x00004000u;
+    #else
+        constexpr ULONG mem_replace_placeholder = MEM_REPLACE_PLACEHOLDER;
+    #endif
+    #ifndef MEM_PRESERVE_PLACEHOLDER
+        constexpr ULONG mem_preserve_placeholder = 0x00000002u;
+    #else
+        constexpr ULONG mem_preserve_placeholder = MEM_PRESERVE_PLACEHOLDER;
+    #endif
+    #ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+        constexpr DWORD load_library_search_system32 = 0x00000800u;
+    #else
+        constexpr DWORD load_library_search_system32 = LOAD_LIBRARY_SEARCH_SYSTEM32;
+    #endif
+#endif
+
+#if defined(__APPLE__)
+inline std::string mach_error_detail(kern_return_t kr)
+{
+    const char* description = ::mach_error_string(static_cast<mach_error_t>(kr));
+    std::string text = "kr=" + std::to_string(static_cast<long long>(kr));
+    text += " (";
+    text += description != nullptr ? description : "unknown Mach error";
+    text += ")";
+    return text;
+}
+#endif
+} // namespace ink_log_mapping_detail
+
 // ==========================================
 class MirroredMemoryMapping
 {
@@ -3756,63 +3961,43 @@ public:
     enum class HugePagesPolicy : unsigned char
     {
         Never, // 不使用大页
-        Try,   // 尝试大页，失败回退（默认，来自 Quill）
-        Always // 必须使用大页，失败则放弃
+        Try,   // 尝试大页，失败回退（默认，来自 Quill；双镜像仍是唯一路径）
+        Always // 必须使用大页，失败则放弃（当前接口保留，底层仍必须双镜像）
     };
 
     MirroredMemoryMapping() = default;
 
-    explicit MirroredMemoryMapping(std::size_t capacity,
+    // requested_capacity 是逻辑队列容量 Q（向上取整为 2 的幂）；内部按平台
+    // 最小粒度 G 计算单视图长度 M = max(Q, G)。低层容量/视图语义：
+    //   - view_length()/capacity() 返回真实单视图长度 M，而不是逻辑容量 Q；
+    //   - data() 指向 [base, base+M)，第二个等长视图位于 [base+M, base+2*M)。
+    explicit MirroredMemoryMapping(std::size_t requested_capacity,
                                    HugePagesPolicy huge_pages = HugePagesPolicy::Try)
-    { create(capacity, huge_pages); }
-
-    ~MirroredMemoryMapping()
     {
-        if (mapped_base)
-        {
-#ifdef __linux__
-            if (mirrored)
-            {
-                // 析构第二个映射（镜像区）
-                ::munmap(static_cast<std::byte*>(mapped_base) + mapped_capacity, mapped_capacity);
-                // mapped_base 自身由第一个映射覆盖，也需 munmap
-                ::munmap(mapped_base, mapped_capacity);
-            }
-            else
-            {
-                ::munmap(mapped_base, mapped_capacity);
-            }
-#elif defined(_WIN32)
-            ::UnmapViewOfFile(static_cast<std::byte*>(mapped_base) + mapped_capacity);
-            ::UnmapViewOfFile(mapped_base);
-            if (mapping_handle != nullptr)
-            {
-                ::CloseHandle(mapping_handle);
-                mapping_handle = nullptr;
-            }
-            ::VirtualFree(mapped_base, 0, MEM_RELEASE);
-#elif defined(__unix__) || defined(__APPLE__)
-            ::munmap(mapped_base, mapped_capacity);
-#endif
-        }
+        create(requested_capacity, huge_pages);
     }
+
+    ~MirroredMemoryMapping() noexcept { release_resources(); }
 
     MirroredMemoryMapping(const MirroredMemoryMapping&) = delete;
     MirroredMemoryMapping& operator=(const MirroredMemoryMapping&) = delete;
+
     MirroredMemoryMapping(MirroredMemoryMapping&& other) noexcept
-        : mapped_base(other.mapped_base),
-          mapped_capacity(other.mapped_capacity),
-          mirrored(other.mirrored)
+        : mapped_base_(other.mapped_base_),
+          view_length_(other.view_length_),
+          mirrored_(other.mirrored_)
 #ifdef _WIN32
           ,
-          mapping_handle(other.mapping_handle)
+          mapping_handle_(other.mapping_handle_),
+          unmap_view_ex_(other.unmap_view_ex_)
 #endif
     {
-        other.mapped_base = nullptr;
-        other.mapped_capacity = 0;
-        other.mirrored = false;
+        other.mapped_base_ = nullptr;
+        other.view_length_ = 0;
+        other.mirrored_ = false;
 #ifdef _WIN32
-        other.mapping_handle = nullptr;
+        other.mapping_handle_ = nullptr;
+        other.unmap_view_ex_ = nullptr;
 #endif
     }
 
@@ -3820,305 +4005,995 @@ public:
     {
         if (this != &other)
         {
-            this->~MirroredMemoryMapping();
-            new (this) MirroredMemoryMapping(std::move(other));
+            release_resources();
+            mapped_base_ = other.mapped_base_;
+            view_length_ = other.view_length_;
+            mirrored_ = other.mirrored_;
+#ifdef _WIN32
+            mapping_handle_ = other.mapping_handle_;
+            unmap_view_ex_ = other.unmap_view_ex_;
+#endif
+            other.mapped_base_ = nullptr;
+            other.view_length_ = 0;
+            other.mirrored_ = false;
+#ifdef _WIN32
+            other.mapping_handle_ = nullptr;
+            other.unmap_view_ex_ = nullptr;
+#endif
         }
         return *this;
     }
 
-    std::byte* data() const noexcept { return static_cast<std::byte*>(mapped_base); }
-    std::size_t capacity() const noexcept { return mapped_capacity; }
+    std::byte* data() const noexcept { return static_cast<std::byte*>(mapped_base_); }
 
-    // 双映射是否生效：非镜像时 [data, data+capacity) 之后不是合法内存，
-    // 读取必须限制在 capacity 内（由 SpscRingBuffer 决定是否截断）。
-    bool is_mirrored() const noexcept { return mirrored; }
+    // 低层语义：真实单视图长度 M（旧名 capacity() 保留为兼容别名；逻辑队列
+    // 容量 Q 由 SpscRingBuffer::capacity() 单独暴露）。
+    std::size_t view_length() const noexcept { return view_length_; }
+    std::size_t capacity() const noexcept { return view_length_; }
+
+    // 仅当两个视图都成功建立后才为 true；默认构造、被移走及失败对象均为 false。
+    bool is_mirrored() const noexcept { return mirrored_; }
+
+    static std::size_t system_page_size()
+    {
+        return query_layout(1).page_size;
+    }
+
+    static std::size_t mapping_granularity()
+    {
+        return query_layout(1).minimum_view;
+    }
 
 private:
-    void create(std::size_t capacity, HugePagesPolicy huge_pages = HugePagesPolicy::Try)
+    struct LayoutInfo
     {
+        const char* platform;
+        std::size_t page_size;
+        std::size_t minimum_view;
+    };
+
+    struct WindowsApi
+    {
+#ifdef _WIN32
+        using VirtualAlloc2Fn = void* (WINAPI*)(HANDLE, void*, SIZE_T, ULONG, ULONG, void*, ULONG);
+        using MapViewOfFile3Fn = void* (WINAPI*)(HANDLE,
+                                                  HANDLE,
+                                                  void*,
+                                                  ULONG64,
+                                                  SIZE_T,
+                                                  ULONG,
+                                                  ULONG,
+                                                  void*,
+                                                  ULONG);
+        using UnmapViewOfFileExFn = BOOL (WINAPI*)(void*, ULONG);
+        VirtualAlloc2Fn virtual_alloc2 = nullptr;
+        MapViewOfFile3Fn map_view3 = nullptr;
+        UnmapViewOfFileExFn unmap_view_ex = nullptr;
+#else
+        using VirtualAlloc2Fn = void*;
+        using MapViewOfFile3Fn = void*;
+        using UnmapViewOfFileExFn = void*;
+#endif
+    };
+
+    [[noreturn]] static void fail_runtime(const LayoutInfo& layout,
+                                          const char* api,
+                                          std::size_t q,
+                                          std::size_t m,
+                                          std::string_view detail)
+    {
+        throw std::runtime_error {
+            ink_log_mapping_detail::format_error(layout.platform, api, q, m, detail)};
+    }
+
+    [[noreturn]] static void fail_runtime(const char* platform,
+                                          const char* api,
+                                          std::size_t q,
+                                          std::size_t m,
+                                          std::string_view detail)
+    {
+        throw std::runtime_error {
+            ink_log_mapping_detail::format_error(platform, api, q, m, detail)};
+    }
+
+    [[noreturn]] static void fail_length(const LayoutInfo& layout,
+                                         const char* api,
+                                         std::size_t q,
+                                         std::size_t m,
+                                         std::string_view detail)
+    {
+        throw std::length_error {
+            ink_log_mapping_detail::format_error(layout.platform, api, q, m, detail)};
+    }
+
+    [[noreturn]] static void fail_length(const char* platform,
+                                         const char* api,
+                                         std::size_t q,
+                                         std::size_t m,
+                                         std::string_view detail)
+    {
+        throw std::length_error {
+            ink_log_mapping_detail::format_error(platform, api, q, m, detail)};
+    }
+
+    static std::size_t normalize_capacity(std::size_t capacity)
+    {
+        const auto* platform = ink_log_mapping_detail::platform_name();
         if (capacity == 0)
         {
-            throw std::invalid_argument {"MirroredMemoryMapping capacity must be positive"};
+            throw std::invalid_argument {ink_log_mapping_detail::format_error(
+                platform, "capacity validation", 0, 0, "capacity must be positive")};
         }
-        if (capacity > std::numeric_limits<std::size_t>::max() / 2)
+        constexpr std::size_t max_two_capacity = std::numeric_limits<std::size_t>::max() / 2;
+        if (capacity > max_two_capacity)
         {
-            throw std::length_error {"MirroredMemoryMapping capacity is too large"};
+            fail_length(platform,
+                        "capacity validation",
+                        capacity,
+                        0,
+                        "capacity exceeds half of size_t; 2*M overflow");
         }
-
-#ifdef __linux__
-        // 大页模式必须走镜像映射流程，否则 SpscRingBuffer 跨边界写入会越界
-        // 因此不再对大页做提前返回，而是让大页与普通页一起走双映射路径
-        (void)huge_pages; // 大页策略暂不使用，保留接口供未来实现大页双映射
-
-        // 双映射步骤（Linux）:
-        // 1. shm_open 创建匿名共享内存（可用 MAP_SHARED 双映射）
-        // 2. ftruncate 设置大小
-        // 3. mmap 预留 2*capacity 虚拟地址空间（PROT_NONE）
-        // 4. MAP_FIXED 将同一 fd 映射到 [base, base+capacity) 和 [base+capacity, base+2*capacity)
-        // 5. shm_unlink 删除共享内存名（fd 仍有效，进程退出后自动回收）
-        char shm_name[64];
-        std::snprintf(shm_name, sizeof(shm_name), "/ink_log_log_%d", ::getpid());
-        int fd = ::shm_open(shm_name, O_CREAT | O_RDWR | O_EXCL, S_IRUSR | S_IWUSR);
-        if (fd < 0)
+        const auto normalized = std::bit_ceil(capacity);
+        if (normalized == 0 || normalized > max_two_capacity)
         {
-            // 回退：非镜像模式（性能略差，需处理回绕）
-            // 注意：只分配 capacity 大小，不需要 2x
-            void* mem = ::mmap(nullptr,
-                               capacity,
-                               PROT_READ | PROT_WRITE,
-                               MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE,
-                               -1,
-                               0);
-            if (mem == MAP_FAILED)
-            {
-                throw std::runtime_error {"MirroredMemoryMapping: fallback mmap failed"};
-            }
-            mapped_base = mem;
-            mapped_capacity = capacity;
-            mirrored = false;
-            return;
+            fail_length(platform,
+                        "capacity validation",
+                        capacity,
+                        normalized,
+                        "rounded capacity exceeds half of size_t; 2*M overflow");
         }
-        ::shm_unlink(shm_name); // 立即删除，fd 仍有效
+        return normalized;
+    }
 
-        if (::ftruncate(fd, static_cast<off_t>(capacity)) < 0)
+    static LayoutInfo query_layout(std::size_t q)
+    {
+        LayoutInfo info {ink_log_mapping_detail::platform_name(), 0, 0};
+        constexpr std::size_t max_size = std::numeric_limits<std::size_t>::max();
+#if defined(_WIN32)
+        SYSTEM_INFO system_info {};
+        ::GetSystemInfo(&system_info);
+        info.page_size = static_cast<std::size_t>(system_info.dwPageSize);
+        info.minimum_view = static_cast<std::size_t>(system_info.dwAllocationGranularity);
+        if (!ink_log_mapping_detail::is_power_of_two(info.page_size) ||
+            !ink_log_mapping_detail::is_power_of_two(info.minimum_view) ||
+            info.page_size == 0 || info.minimum_view < info.page_size ||
+            (info.minimum_view % info.page_size) != 0)
         {
-            ::close(fd);
-            throw std::runtime_error {"MirroredMemoryMapping: ftruncate failed"};
+            fail_runtime(info,
+                         "GetSystemInfo",
+                         q,
+                         0,
+                         "invalid page_size=" + std::to_string(info.page_size) +
+                             " granularity=" + std::to_string(info.minimum_view) +
+                             "; granularity must be a power of two compatible with page size");
         }
-
-        const std::size_t reserved_size = capacity * 2;
-        // 预留 2*capacity 虚拟地址空间
-        void* reserve =
-            ::mmap(nullptr, reserved_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (reserve == MAP_FAILED)
+#elif defined(__APPLE__)
+        errno = 0;
+        const long raw_page = ::sysconf(_SC_PAGESIZE);
+        if (raw_page <= 0 ||
+            static_cast<std::size_t>(raw_page) > max_size / 2 ||
+            !ink_log_mapping_detail::is_power_of_two(static_cast<std::size_t>(raw_page)))
         {
-            ::close(fd);
-            throw std::runtime_error {"MirroredMemoryMapping: reserve mmap failed"};
+            fail_runtime(info,
+                         "sysconf(_SC_PAGESIZE)",
+                         q,
+                         0,
+                         "invalid process page size=" + std::to_string(raw_page) + "; " +
+                             ink_log_mapping_detail::native_error("errno", errno));
         }
-
-        // 主映射：[reserve, reserve+capacity)
-        void* primary = ::mmap(reserve,
-                               capacity,
-                               PROT_READ | PROT_WRITE,
-                               MAP_SHARED | MAP_FIXED | MAP_POPULATE,
-                               fd,
-                               0);
-        if (primary != reserve)
+        info.page_size = static_cast<std::size_t>(raw_page);
+        info.minimum_view = info.page_size;
+#elif defined(__linux__)
+        errno = 0;
+        const long raw_page = ::sysconf(_SC_PAGESIZE);
+        if (raw_page <= 0 ||
+            static_cast<std::size_t>(raw_page) > max_size / 2 ||
+            !ink_log_mapping_detail::is_power_of_two(static_cast<std::size_t>(raw_page)))
         {
-            if (primary != MAP_FAILED) { ::munmap(primary, capacity); }
-            ::munmap(reserve, reserved_size);
-            ::close(fd);
-            throw std::runtime_error {"MirroredMemoryMapping: primary mmap failed"};
+            fail_runtime(info,
+                         "sysconf(_SC_PAGESIZE)",
+                         q,
+                         0,
+                         "invalid process page size=" + std::to_string(raw_page) + "; " +
+                             ink_log_mapping_detail::native_error("errno", errno));
         }
-
-        // 镜像映射：[reserve+capacity, reserve+2*capacity)
-        auto* mirror_target = static_cast<std::byte*>(reserve) + capacity;
-        void* mirror = ::mmap(mirror_target,
-                              capacity,
-                              PROT_READ | PROT_WRITE,
-                              MAP_SHARED | MAP_FIXED | MAP_POPULATE,
-                              fd,
-                              0);
-        if (mirror != mirror_target)
-        {
-            if (mirror != MAP_FAILED) { ::munmap(mirror, capacity); }
-            ::munmap(reserve, reserved_size);
-            ::close(fd);
-            // 镜像映射失败，但主映射还在——继续使用非镜像模式
-            // 分配 capacity 大小的普通内存
-            void* mem = ::mmap(nullptr,
-                               capacity,
-                               PROT_READ | PROT_WRITE,
-                               MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE,
-                               -1,
-                               0);
-            if (mem == MAP_FAILED)
-            {
-                throw std::runtime_error {"MirroredMemoryMapping: fallback mmap failed"};
-            }
-            mapped_base = mem;
-            mapped_capacity = capacity;
-            mirrored = false;
-            return;
-        }
-
-        mapped_base = reserve;
-        mapped_capacity = capacity;
-        mirrored = true;
-        ::close(fd);
-#elif defined(_WIN32)
-        // Windows: CreateFileMapping + MapViewOfFileEx
-        const DWORD capacity_high = static_cast<DWORD>(capacity >> 32);
-        const DWORD capacity_low = static_cast<DWORD>(capacity & 0xFFFFFFFFu);
-        HANDLE file_mapping = ::CreateFileMappingW(INVALID_HANDLE_VALUE,
-                                                   nullptr,
-                                                   PAGE_READWRITE,
-                                                   capacity_high,
-                                                   capacity_low,
-                                                   nullptr);
-        if (!file_mapping)
-        {
-            throw std::runtime_error {"MirroredMemoryMapping: CreateFileMappingW failed"};
-        }
-
-        // 预留 2*capacity 虚拟地址；MapViewOfFileEx 必须映射到该保留区间。
-        void* reserve = ::VirtualAlloc(nullptr, capacity * 2, MEM_RESERVE, PAGE_NOACCESS);
-        if (!reserve)
-        {
-            ::CloseHandle(file_mapping);
-            throw std::runtime_error {"MirroredMemoryMapping: VirtualAlloc failed"};
-        }
-
-        // 映射到 reserve
-        void* primary =
-            ::MapViewOfFileEx(file_mapping, FILE_MAP_ALL_ACCESS, 0, 0, capacity, reserve);
-        if (!primary)
-        {
-            ::VirtualFree(reserve, 0, MEM_RELEASE);
-            ::CloseHandle(file_mapping);
-            throw std::runtime_error {"MirroredMemoryMapping: primary MapViewOfFileEx failed"};
-        }
-
-        // 映射到 reserve+capacity（镜像）
-        void* mirror = ::MapViewOfFileEx(file_mapping,
-                                         FILE_MAP_ALL_ACCESS,
-                                         0,
-                                         0,
-                                         capacity,
-                                         static_cast<std::byte*>(reserve) + capacity);
-        if (!mirror)
-        {
-            ::UnmapViewOfFile(primary);
-            ::VirtualFree(reserve, 0, MEM_RELEASE);
-            ::CloseHandle(file_mapping);
-            throw std::runtime_error {"MirroredMemoryMapping: mirror MapViewOfFileEx failed"};
-        }
-
-        mapped_base = reserve;
-        mapped_capacity = capacity;
-        mirrored = true;
-        mapping_handle = file_mapping;
-#elif defined(__unix__) || defined(__APPLE__)
-        // 非 Linux POSIX 回退：单映射非镜像缓冲；SPSC 按回绕逻辑工作。
-        (void)huge_pages;
-        int flags = MAP_PRIVATE;
-    #ifdef MAP_ANONYMOUS
-        flags |= MAP_ANONYMOUS;
-    #else
-        flags |= MAP_ANON;
-    #endif
-        void* mem = ::mmap(nullptr, capacity, PROT_READ | PROT_WRITE, flags, -1, 0);
-        if (mem == MAP_FAILED)
-        {
-            throw std::runtime_error {"MirroredMemoryMapping: fallback mmap failed"};
-        }
-        mapped_base = mem;
-        mapped_capacity = capacity;
-        mirrored = false;
+        info.page_size = static_cast<std::size_t>(raw_page);
+        info.minimum_view = info.page_size;
 #else
-        (void)huge_pages;
-        throw std::runtime_error {"MirroredMemoryMapping: unsupported platform"};
+        fail_runtime(info,
+                     "SPSC mirrored mapping",
+                     q,
+                     0,
+                     "no native dual-view mapping on this platform; ordinary buffer fallback removed (sync logging remains available)");
+#endif
+
+#ifdef INK_LOG_MIRRORED_MAPPING_TEST_HOOKS
+        const auto override_granularity = INK_LOG_MAPPING_TEST_OVERRIDE();
+        if (override_granularity != 0)
+        {
+            if (!ink_log_mapping_detail::is_power_of_two(override_granularity) ||
+                override_granularity < info.page_size ||
+                override_granularity < info.minimum_view ||
+                override_granularity > max_size / 2)
+            {
+                fail_runtime(info,
+                             "test granularity override",
+                             q,
+                             0,
+                             "invalid override=" + std::to_string(override_granularity) +
+                                 " page_size=" + std::to_string(info.page_size) +
+                                 " actual_granularity=" + std::to_string(info.minimum_view));
+            }
+            info.minimum_view = override_granularity;
+        }
+#endif
+        if (!ink_log_mapping_detail::is_power_of_two(info.page_size) ||
+            !ink_log_mapping_detail::is_power_of_two(info.minimum_view) ||
+            info.page_size == 0 || info.minimum_view < info.page_size ||
+            (info.minimum_view % info.page_size) != 0 || info.minimum_view > max_size / 2)
+        {
+            fail_runtime(info,
+                         "layout validation",
+                         q,
+                         0,
+                         "invalid page_size=" + std::to_string(info.page_size) +
+                             " granularity=" + std::to_string(info.minimum_view));
+        }
+        return info;
+    }
+
+    void create(std::size_t requested_capacity, HugePagesPolicy huge_pages)
+    {
+        (void)huge_pages; // 接口保留；任何成功对象都必须走真实双镜像
+        const auto q = normalize_capacity(requested_capacity);
+        const auto layout = query_layout(q);
+        const std::size_t m = q > layout.minimum_view ? q : layout.minimum_view;
+        if (!ink_log_mapping_detail::is_power_of_two(m) ||
+            m > std::numeric_limits<std::size_t>::max() / 2)
+        {
+            fail_length(layout,
+                        "layout validation",
+                        q,
+                        m,
+                        "M is not a valid power-of-two view or 2*M overflows size_t");
+        }
+#if defined(_WIN32)
+        create_windows(layout, q, m);
+#elif defined(__APPLE__)
+        create_macos(layout, q, m);
+#elif defined(__linux__)
+        create_linux(layout, q, m);
+#else
+        (void)layout;
 #endif
     }
 
-    void* mapped_base = nullptr;
-    std::size_t mapped_capacity = 0;
-    bool mirrored = true;
+#if defined(__linux__)
+    void create_linux(const LayoutInfo& layout, std::size_t q, std::size_t m)
+    {
+        const std::size_t total = 2 * m;
+        static std::atomic<unsigned long long> shm_sequence {0};
+        const auto sequence = shm_sequence.fetch_add(1, std::memory_order_relaxed) + 1;
+        char shm_name[128] {};
+        const int written = std::snprintf(shm_name,
+                                          sizeof(shm_name),
+                                          "/ink_log_mirror_%lld_%llu",
+                                          static_cast<long long>(::getpid()),
+                                          static_cast<unsigned long long>(sequence));
+        if (written <= 0 || static_cast<std::size_t>(written) >= sizeof(shm_name))
+        {
+            fail_runtime(layout,
+                         "shm_open",
+                         q,
+                         m,
+                         "generated shared-memory name exceeds buffer");
+        }
+
+        int fd = -1;
+        if (INK_LOG_MAPPING_TEST_FAIL(linux_shm_open))
+        {
+            errno = EIO;
+        }
+        else
+        {
+            fd = ::shm_open(shm_name, O_CREAT | O_RDWR | O_EXCL, S_IRUSR | S_IWUSR);
+        }
+        if (fd < 0)
+        {
+            const int error = errno;
+            const auto detail = ink_log_mapping_detail::native_error("errno", error);
+            fail_runtime(layout, "shm_open", q, m, detail + " name=" + shm_name);
+        }
+        INK_LOG_MAPPING_TEST_ACQUIRE();
+
+        auto close_fd = [&]() noexcept
+        {
+            if (fd >= 0)
+            {
+                if (::close(fd) == 0) { INK_LOG_MAPPING_TEST_RELEASE(); }
+                fd = -1;
+            }
+        };
+
+        bool unlink_ok = true;
+        if (INK_LOG_MAPPING_TEST_FAIL(linux_shm_unlink))
+        {
+            errno = EIO;
+            unlink_ok = false;
+        }
+        else if (::shm_unlink(shm_name) != 0)
+        {
+            unlink_ok = false;
+        }
+        if (!unlink_ok)
+        {
+            const int error = errno;
+            const auto detail = ink_log_mapping_detail::native_error("errno", error);
+            // Best-effort removal if the first unlink failed transiently; the original
+            // error is preserved and reported, and fd cleanup runs exactly once.
+            (void)::shm_unlink(shm_name);
+            close_fd();
+            fail_runtime(layout, "shm_unlink", q, m, detail + " name=" + shm_name);
+        }
+
+        if (m > static_cast<std::size_t>(std::numeric_limits<off_t>::max()))
+        {
+            close_fd();
+            fail_length(layout,
+                        "ftruncate",
+                        q,
+                        m,
+                        "M exceeds off_t max=" +
+                            std::to_string(static_cast<long long>(std::numeric_limits<off_t>::max())));
+        }
+
+        bool truncate_ok = true;
+        if (INK_LOG_MAPPING_TEST_FAIL(linux_ftruncate))
+        {
+            errno = EIO;
+            truncate_ok = false;
+        }
+        else if (::ftruncate(fd, static_cast<off_t>(m)) != 0)
+        {
+            truncate_ok = false;
+        }
+        if (!truncate_ok)
+        {
+            const int error = errno;
+            const auto detail = ink_log_mapping_detail::native_error("errno", error);
+            close_fd();
+            fail_runtime(layout, "ftruncate", q, m, detail);
+        }
+
+        void* reserve = nullptr;
+        bool reserve_ok = true;
+        if (INK_LOG_MAPPING_TEST_FAIL(linux_reserve))
+        {
+            errno = EIO;
+            reserve_ok = false;
+        }
+        else
+        {
+            errno = 0;
+            reserve = ::mmap(nullptr, total, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (reserve == MAP_FAILED)
+            {
+                reserve_ok = false;
+                reserve = nullptr;
+            }
+        }
+        if (!reserve_ok)
+        {
+            const int error = errno;
+            const auto detail = ink_log_mapping_detail::native_error("errno", error);
+            close_fd();
+            fail_runtime(layout, "mmap(reserve)", q, m, detail);
+        }
+        INK_LOG_MAPPING_TEST_ACQUIRE();
+
+        auto unmap_region = [&]() noexcept
+        {
+            if (reserve != nullptr)
+            {
+                if (::munmap(reserve, total) == 0) { INK_LOG_MAPPING_TEST_RELEASE(); }
+                reserve = nullptr;
+            }
+        };
+
+        void* primary = nullptr;
+        bool primary_ok = true;
+        if (INK_LOG_MAPPING_TEST_FAIL(linux_map_primary))
+        {
+            errno = EIO;
+            primary_ok = false;
+        }
+        else
+        {
+            errno = 0;
+            primary = ::mmap(reserve,
+                             m,
+                             PROT_READ | PROT_WRITE,
+                             MAP_SHARED | MAP_FIXED | MAP_POPULATE,
+                             fd,
+                             0);
+            if (primary != reserve)
+            {
+                primary_ok = false;
+            }
+        }
+        if (!primary_ok)
+        {
+            const int error = errno != 0 ? errno : EINVAL;
+            const auto detail = ink_log_mapping_detail::native_error("errno", error);
+            if (primary != nullptr && primary != MAP_FAILED && primary != reserve)
+            {
+                ::munmap(primary, m);
+            }
+            unmap_region();
+            close_fd();
+            fail_runtime(layout, "mmap(primary MAP_SHARED|MAP_FIXED)", q, m, detail);
+        }
+
+        void* const mirror_target = static_cast<std::byte*>(reserve) + m;
+        void* mirror = nullptr;
+        bool mirror_ok = true;
+        if (INK_LOG_MAPPING_TEST_FAIL(linux_map_mirror))
+        {
+            errno = EIO;
+            mirror_ok = false;
+        }
+        else
+        {
+            errno = 0;
+            mirror = ::mmap(mirror_target,
+                            m,
+                            PROT_READ | PROT_WRITE,
+                            MAP_SHARED | MAP_FIXED | MAP_POPULATE,
+                            fd,
+                            0);
+            if (mirror != mirror_target)
+            {
+                mirror_ok = false;
+            }
+        }
+        if (!mirror_ok)
+        {
+            const int error = errno != 0 ? errno : EINVAL;
+            const auto detail = ink_log_mapping_detail::native_error("errno", error);
+            if (mirror != nullptr && mirror != MAP_FAILED && mirror != mirror_target)
+            {
+                ::munmap(mirror, m);
+            }
+            unmap_region();
+            close_fd();
+            fail_runtime(layout, "mmap(mirror MAP_SHARED|MAP_FIXED)", q, m, detail);
+        }
+
+        bool close_ok = true;
+        if (::close(fd) != 0) { close_ok = false; }
+        if (!close_ok)
+        {
+            const int error = errno;
+            const auto detail = ink_log_mapping_detail::native_error("errno", error);
+            fd = -1;
+            INK_LOG_MAPPING_TEST_RELEASE();
+            unmap_region();
+            fail_runtime(layout, "close", q, m, detail);
+        }
+        INK_LOG_MAPPING_TEST_RELEASE();
+        fd = -1;
+
+        mapped_base_ = reserve;
+        view_length_ = m;
+        mirrored_ = true;
+    }
+#endif
+
+#if defined(_WIN32)
+    static FARPROC resolve_windows_proc(const char* name) noexcept
+    {
+        const wchar_t* const modules[] = {L"KernelBase.dll", L"kernel32.dll"};
+        for (const wchar_t* module_name : modules)
+        {
+            HMODULE module = ::GetModuleHandleW(module_name);
+            if (module != nullptr)
+            {
+                if (FARPROC proc = ::GetProcAddress(module, name)) { return proc; }
+            }
+        }
+        static HMODULE apiset = []() noexcept -> HMODULE
+        {
+            HMODULE existing = ::GetModuleHandleW(L"api-ms-win-core-memory-l1-1-6.dll");
+            if (existing != nullptr) { return existing; }
+            return ::LoadLibraryExW(L"api-ms-win-core-memory-l1-1-6.dll",
+                                    nullptr,
+                                    ink_log_mapping_detail::load_library_search_system32);
+        }();
+        if (apiset != nullptr) { return ::GetProcAddress(apiset, name); }
+        return nullptr;
+    }
+
+    static WindowsApi load_windows_api(const LayoutInfo& layout, std::size_t q, std::size_t m)
+    {
+        WindowsApi api {};
+        api.virtual_alloc2 = reinterpret_cast<WindowsApi::VirtualAlloc2Fn>(
+            resolve_windows_proc("VirtualAlloc2"));
+        if (api.virtual_alloc2 == nullptr)
+        {
+            const DWORD raw_error = ::GetLastError();
+            const DWORD error = raw_error != 0 ? raw_error : 127;
+            fail_runtime(layout,
+                         "GetProcAddress(VirtualAlloc2)",
+                         q,
+                         m,
+                         ink_log_mapping_detail::native_error_win(error) +
+                             " requires Windows 10 1803+ memory API");
+        }
+        api.map_view3 = reinterpret_cast<WindowsApi::MapViewOfFile3Fn>(
+            resolve_windows_proc("MapViewOfFile3"));
+        if (api.map_view3 == nullptr)
+        {
+            const DWORD raw_error = ::GetLastError();
+            const DWORD error = raw_error != 0 ? raw_error : 127;
+            fail_runtime(layout,
+                         "GetProcAddress(MapViewOfFile3)",
+                         q,
+                         m,
+                         ink_log_mapping_detail::native_error_win(error) +
+                             " requires Windows 10 1803+ memory API");
+        }
+        api.unmap_view_ex = reinterpret_cast<WindowsApi::UnmapViewOfFileExFn>(
+            resolve_windows_proc("UnmapViewOfFileEx"));
+        if (api.unmap_view_ex == nullptr)
+        {
+            const DWORD raw_error = ::GetLastError();
+            const DWORD error = raw_error != 0 ? raw_error : 127;
+            fail_runtime(layout,
+                         "GetProcAddress(UnmapViewOfFileEx)",
+                         q,
+                         m,
+                         ink_log_mapping_detail::native_error_win(error) +
+                             " requires Windows 10 1803+ memory API");
+        }
+        return api;
+    }
+
+    void create_windows(const LayoutInfo& layout, std::size_t q, std::size_t m)
+    {
+        const auto api = load_windows_api(layout, q, m);
+        const std::size_t total = 2 * m;
+        const DWORD section_high = static_cast<DWORD>(static_cast<unsigned long long>(m) >> 32);
+        const DWORD section_low = static_cast<DWORD>(static_cast<unsigned long long>(m) & 0xFFFFFFFFu);
+
+        void* base = nullptr;
+        if (INK_LOG_MAPPING_TEST_FAIL(win_reserve))
+        {
+            ::SetLastError(ERROR_GEN_FAILURE);
+            const DWORD error = ::GetLastError();
+            fail_runtime(layout,
+                         "VirtualAlloc2(MEM_RESERVE|MEM_RESERVE_PLACEHOLDER)",
+                         q,
+                         m,
+                         ink_log_mapping_detail::native_error_win(error));
+        }
+        base = api.virtual_alloc2(::GetCurrentProcess(),
+                                  nullptr,
+                                  static_cast<SIZE_T>(total),
+                                  MEM_RESERVE | ink_log_mapping_detail::mem_reserve_placeholder,
+                                  PAGE_NOACCESS,
+                                  nullptr,
+                                  0);
+        if (base == nullptr)
+        {
+            const DWORD error = ::GetLastError();
+            fail_runtime(layout,
+                         "VirtualAlloc2(MEM_RESERVE|MEM_RESERVE_PLACEHOLDER)",
+                         q,
+                         m,
+                         ink_log_mapping_detail::native_error_win(error));
+        }
+        INK_LOG_MAPPING_TEST_ACQUIRE(); // one 2*M reservation placeholder
+
+        bool split_ok = true;
+        if (INK_LOG_MAPPING_TEST_FAIL(win_split))
+        {
+            ::SetLastError(ERROR_GEN_FAILURE);
+            split_ok = false;
+        }
+        else if (!::VirtualFree(base,
+                                static_cast<SIZE_T>(m),
+                                MEM_RELEASE | ink_log_mapping_detail::mem_preserve_placeholder))
+        {
+            split_ok = false;
+        }
+        if (!split_ok)
+        {
+            const DWORD error = ::GetLastError();
+            const auto detail = ink_log_mapping_detail::native_error_win(error);
+            if (::VirtualFree(base, 0, MEM_RELEASE)) { INK_LOG_MAPPING_TEST_RELEASE(); }
+            fail_runtime(layout,
+                         "VirtualFree(MEM_PRESERVE_PLACEHOLDER)",
+                         q,
+                         m,
+                         detail);
+        }
+        // Split: one reservation became two independent placeholders.
+        INK_LOG_MAPPING_TEST_RELEASE();
+        INK_LOG_MAPPING_TEST_ACQUIRE();
+        INK_LOG_MAPPING_TEST_ACQUIRE();
+
+        void* const second_placeholder = static_cast<std::byte*>(base) + m;
+        auto release_placeholders = [&]() noexcept
+        {
+            if (base != nullptr)
+            {
+                if (::VirtualFree(base, 0, MEM_RELEASE)) { INK_LOG_MAPPING_TEST_RELEASE(); }
+            }
+            if (second_placeholder != nullptr)
+            {
+                if (::VirtualFree(second_placeholder, 0, MEM_RELEASE))
+                {
+                    INK_LOG_MAPPING_TEST_RELEASE();
+                }
+            }
+        };
+
+        HANDLE section = nullptr;
+        if (INK_LOG_MAPPING_TEST_FAIL(win_create_section))
+        {
+            ::SetLastError(ERROR_GEN_FAILURE);
+            const DWORD error = ::GetLastError();
+            const auto detail = ink_log_mapping_detail::native_error_win(error);
+            release_placeholders();
+            fail_runtime(layout, "CreateFileMappingW", q, m, detail);
+        }
+        section = ::CreateFileMappingW(INVALID_HANDLE_VALUE,
+                                       nullptr,
+                                       PAGE_READWRITE,
+                                       section_high,
+                                       section_low,
+                                       nullptr);
+        if (section == nullptr)
+        {
+            const DWORD error = ::GetLastError();
+            const auto detail = ink_log_mapping_detail::native_error_win(error);
+            release_placeholders();
+            fail_runtime(layout, "CreateFileMappingW", q, m, detail);
+        }
+        INK_LOG_MAPPING_TEST_ACQUIRE(); // section handle
+
+        auto close_section = [&]() noexcept
+        {
+            if (section != nullptr)
+            {
+                if (::CloseHandle(section)) { INK_LOG_MAPPING_TEST_RELEASE(); }
+                section = nullptr;
+            }
+        };
+
+        void* primary = nullptr;
+        if (INK_LOG_MAPPING_TEST_FAIL(win_map_first))
+        {
+            ::SetLastError(ERROR_GEN_FAILURE);
+        }
+        else
+        {
+            primary = api.map_view3(section,
+                                    ::GetCurrentProcess(),
+                                    base,
+                                    0,
+                                    static_cast<SIZE_T>(m),
+                                    ink_log_mapping_detail::mem_replace_placeholder,
+                                    PAGE_READWRITE,
+                                    nullptr,
+                                    0);
+        }
+        if (INK_LOG_MAPPING_TEST_FAIL(win_map_first) || primary != base)
+        {
+            const DWORD error = ::GetLastError() != 0 ? ::GetLastError() : ERROR_INVALID_ADDRESS;
+            const auto detail = ink_log_mapping_detail::native_error_win(error);
+            if (primary != nullptr && primary != base)
+            {
+                api.unmap_view_ex(primary, 0);
+            }
+            release_placeholders();
+            close_section();
+            fail_runtime(layout, "MapViewOfFile3(primary)", q, m, detail);
+        }
+        // Placeholder 1 became the primary mapped view.
+        INK_LOG_MAPPING_TEST_RELEASE();
+        INK_LOG_MAPPING_TEST_ACQUIRE();
+
+        void* mirror = nullptr;
+        if (INK_LOG_MAPPING_TEST_FAIL(win_map_second))
+        {
+            ::SetLastError(ERROR_GEN_FAILURE);
+        }
+        else
+        {
+            mirror = api.map_view3(section,
+                                   ::GetCurrentProcess(),
+                                   second_placeholder,
+                                   0,
+                                   static_cast<SIZE_T>(m),
+                                   ink_log_mapping_detail::mem_replace_placeholder,
+                                   PAGE_READWRITE,
+                                   nullptr,
+                                   0);
+        }
+        if (INK_LOG_MAPPING_TEST_FAIL(win_map_second) || mirror != second_placeholder)
+        {
+            const DWORD error = ::GetLastError() != 0 ? ::GetLastError() : ERROR_INVALID_ADDRESS;
+            const auto detail = ink_log_mapping_detail::native_error_win(error);
+            if (mirror != nullptr && mirror != second_placeholder)
+            {
+                api.unmap_view_ex(mirror, 0);
+            }
+            // First half is a mapped view now; second is still a placeholder.
+            if (api.unmap_view_ex(base, 0)) { INK_LOG_MAPPING_TEST_RELEASE(); }
+            if (::VirtualFree(second_placeholder, 0, MEM_RELEASE))
+            {
+                INK_LOG_MAPPING_TEST_RELEASE();
+            }
+            close_section();
+            fail_runtime(layout, "MapViewOfFile3(mirror)", q, m, detail);
+        }
+        // Placeholder 2 became the mirror mapped view.
+        INK_LOG_MAPPING_TEST_RELEASE();
+        INK_LOG_MAPPING_TEST_ACQUIRE();
+
+        mapped_base_ = base;
+        view_length_ = m;
+        mapping_handle_ = section;
+        unmap_view_ex_ = api.unmap_view_ex;
+        mirrored_ = true;
+    }
+#endif
+
+#if defined(__APPLE__)
+    void create_macos(const LayoutInfo& layout, std::size_t q, std::size_t m)
+    {
+        constexpr std::size_t max_size = std::numeric_limits<std::size_t>::max();
+        const std::size_t total = 2 * m;
+        if (m > static_cast<std::size_t>(std::numeric_limits<mach_vm_size_t>::max()) ||
+            total > static_cast<std::size_t>(std::numeric_limits<mach_vm_size_t>::max()) ||
+            m > static_cast<std::size_t>(std::numeric_limits<mach_vm_address_t>::max()) ||
+            total > static_cast<std::size_t>(std::numeric_limits<std::uintptr_t>::max()))
+        {
+            fail_length(layout,
+                        "mach_vm_allocate",
+                        q,
+                        m,
+                        "M or 2*M does not fit mach_vm_size_t/mach_vm_address_t/uintptr_t");
+        }
+
+        mach_vm_address_t base = 0;
+        kern_return_t kr = KERN_SUCCESS;
+        if (INK_LOG_MAPPING_TEST_FAIL(mac_allocate))
+        {
+            kr = KERN_FAILURE;
+        }
+        else
+        {
+            kr = ::mach_vm_allocate(::mach_task_self(),
+                                    &base,
+                                    static_cast<mach_vm_size_t>(total),
+                                    VM_FLAGS_ANYWHERE);
+        }
+        if (kr != KERN_SUCCESS)
+        {
+            fail_runtime(layout,
+                         "mach_vm_allocate",
+                         q,
+                         m,
+                         ink_log_mapping_detail::mach_error_detail(kr));
+        }
+        if (base == 0)
+        {
+            fail_runtime(layout,
+                         "mach_vm_allocate(address validation)",
+                         q,
+                         m,
+                         "invalid allocated base=0");
+        }
+        INK_LOG_MAPPING_TEST_ACQUIRE(); // one 2*M Mach VM allocation (owned immediately)
+        if ((base % static_cast<mach_vm_address_t>(layout.page_size)) != 0 ||
+            base > static_cast<mach_vm_address_t>(std::numeric_limits<std::uintptr_t>::max()) ||
+            base > static_cast<mach_vm_address_t>(max_size - m))
+        {
+            const auto detail = "invalid allocated base=" + std::to_string(base);
+            if (::mach_vm_deallocate(::mach_task_self(),
+                                     base,
+                                     static_cast<mach_vm_size_t>(total)) == KERN_SUCCESS)
+            {
+                INK_LOG_MAPPING_TEST_RELEASE();
+            }
+            fail_runtime(layout,
+                         "mach_vm_allocate(address validation)",
+                         q,
+                         m,
+                         detail);
+        }
+
+        auto deallocate = [&]() noexcept
+        {
+            if (base != 0)
+            {
+                if (::mach_vm_deallocate(::mach_task_self(),
+                                         base,
+                                         static_cast<mach_vm_size_t>(total)) == KERN_SUCCESS)
+                {
+                    INK_LOG_MAPPING_TEST_RELEASE();
+                }
+                base = 0;
+            }
+        };
+
+        const mach_vm_address_t target =
+            base + static_cast<mach_vm_address_t>(m);
+        mach_vm_address_t remap_target = target;
+        vm_prot_t current_protection = VM_PROT_READ | VM_PROT_WRITE;
+        vm_prot_t maximum_protection = VM_PROT_READ | VM_PROT_WRITE;
+        kr = KERN_SUCCESS;
+        if (INK_LOG_MAPPING_TEST_FAIL(mac_remap))
+        {
+            kr = KERN_FAILURE;
+        }
+        else
+        {
+            kr = ::mach_vm_remap(::mach_task_self(),
+                                 &remap_target,
+                                 static_cast<mach_vm_size_t>(m),
+                                 0,
+                                 VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+                                 ::mach_task_self(),
+                                 base,
+                                 FALSE,
+                                 &current_protection,
+                                 &maximum_protection,
+                                 VM_INHERIT_DEFAULT);
+        }
+        const bool permissions_ok =
+            (current_protection & (VM_PROT_READ | VM_PROT_WRITE)) ==
+            (VM_PROT_READ | VM_PROT_WRITE);
+        if (kr != KERN_SUCCESS || remap_target != target || !permissions_ok)
+        {
+            std::string detail;
+            if (kr != KERN_SUCCESS)
+            {
+                detail = ink_log_mapping_detail::mach_error_detail(kr);
+            }
+            else
+            {
+                detail = "kr=0 returned_target=" + std::to_string(remap_target) +
+                         " expected_target=" + std::to_string(target) +
+                         " current_protection=" + std::to_string(current_protection) +
+                         " maximum_protection=" + std::to_string(maximum_protection);
+            }
+            deallocate();
+            fail_runtime(layout, "mach_vm_remap", q, m, detail);
+        }
+
+        mapped_base_ = reinterpret_cast<void*>(static_cast<std::uintptr_t>(base));
+        view_length_ = m;
+        mirrored_ = true;
+    }
+#endif
+
+    void release_resources() noexcept
+    {
+        if (mapped_base_ == nullptr) { return; }
+#if defined(__linux__)
+        const bool first_ok = ::munmap(mapped_base_, view_length_) == 0;
+        const bool second_ok =
+            ::munmap(static_cast<std::byte*>(mapped_base_) + view_length_, view_length_) == 0;
+        if (first_ok && second_ok) { INK_LOG_MAPPING_TEST_RELEASE(); }
+#elif defined(_WIN32)
+        if (unmap_view_ex_ != nullptr)
+        {
+            if (unmap_view_ex_(mapped_base_, 0)) { INK_LOG_MAPPING_TEST_RELEASE(); }
+            if (unmap_view_ex_(static_cast<std::byte*>(mapped_base_) + view_length_, 0))
+            {
+                INK_LOG_MAPPING_TEST_RELEASE();
+            }
+        }
+        if (mapping_handle_ != nullptr)
+        {
+            if (::CloseHandle(mapping_handle_)) { INK_LOG_MAPPING_TEST_RELEASE(); }
+            mapping_handle_ = nullptr;
+        }
+        unmap_view_ex_ = nullptr;
+#elif defined(__APPLE__)
+        const auto base = static_cast<mach_vm_address_t>(
+            reinterpret_cast<std::uintptr_t>(mapped_base_));
+        if (::mach_vm_deallocate(::mach_task_self(),
+                                 base,
+                                 static_cast<mach_vm_size_t>(2 * view_length_)) == KERN_SUCCESS)
+        {
+            INK_LOG_MAPPING_TEST_RELEASE();
+        }
+#else
+        // No native mirrored mapping is ever constructed on unsupported platforms.
+#endif
+        mapped_base_ = nullptr;
+        view_length_ = 0;
+        mirrored_ = false;
+    }
+
+    void* mapped_base_ = nullptr;
+    std::size_t view_length_ = 0;
+    bool mirrored_ = false;
 #ifdef _WIN32
-    HANDLE mapping_handle = nullptr;
+    HANDLE mapping_handle_ = nullptr;
+    WindowsApi::UnmapViewOfFileExFn unmap_view_ex_ = nullptr;
 #endif
 };
 
 // ==========================================
 // SPSC 镜像环形缓冲区
-// 单生产者单消费者，无锁，投机写入
+// 单生产者单消费者，无锁、投机写入；所有成功实例都拥有真实双镜像映射。
 //
 // 核心设计:
-//   1. 镜像映射: 同一物理内存映射到两段连续虚拟地址
-//      写入时用 write_position & position_mask 计算偏移，镜像保证跨边界数据在虚拟地址空间连续
-//      无需处理环形缓冲区的回绕问题，一次 memcpy 搞定
-//
-//   2. 单调递增位置: write_position 和 nread 都是单调递增的 uint64
-//      实际缓冲区偏移 = position & (capacity - 1)（capacity 为 2 的幂，等价于取模）
-//      避免传统环形缓冲区 nread/nwritten 回绕时的 ABA 问题
-//
-//   3. write_limit = nread + capacity: 将"可用空间"计算从
-//      (capacity - (write_position - nread)) 转化为 (write_limit - write_position)
-//      一次无符号减法即得可用字节数，无需判断回绕
-//
-//   4. 投机写入(speculative write): writer 缓存 write_limit 到本地变量
-//      热路径上先估算空间，不足时才加载原子值精确计算
-//      避免热路径上的原子 load（跨 cache line 的 bounce 代价约 40-100ns）
-//
-//   5. 批量读取提交: consumer 累积 consume 字节到 reader_pending_write_limit，
-//      仅在达到 read_commit_threshold (容量 5%) 时执行一次原子 store 更新 write_limit
-//      大幅减少 write_limit 所在 cache line 的远程失效（来自 Quill）
+//   1. 逻辑容量 Q（capacity()）与真实单视图长度 M（view_length()）分离：
+//      Q 决定队列满/Block/Drop/flush/批量阈值；M 是地址掩码和镜像间距。
+//      两个视图是 [base, base+M) 与 [base+M, base+2*M)，M >= Q 且为 2 的幂。
+//      因此可积压字节数不超过 Q，但地址按 absolute_position & (M-1) 定位，
+//      无需跳尾标记、尾部填充或单映射回退分支。
+//   2. 单调递增位置: write_position 与 write_limit 使用绝对字节位置；
+//      write_limit = nread + Q。
+//   3. 投机写入: writer 缓存 write_limit，减少跨核原子 load。
+//   4. 批量读取提交: consumer 累积到 Q 的 5% 后提交 write_limit。
 // ==========================================
 class SpscRingBuffer
 {
 public:
-    // capacity 可以是任意正数；内部向上取整到 2 的幂，满足位掩码回绕算法。
+    // capacity 可以是任意正数；逻辑容量 Q 向上取整到 2 的幂。
+    // 真实单视图长度 M 由 MirroredMemoryMapping 按平台粒度选择并满足 M >= Q。
     explicit SpscRingBuffer(std::size_t capacity = 256 * 1024,
                             MirroredMemoryMapping::HugePagesPolicy huge_pages =
                                 MirroredMemoryMapping::HugePagesPolicy::Try)
-        : ring_buffer(normalize_capacity(capacity), huge_pages),
+        : buffer_capacity(normalize_capacity(capacity)),
+          ring_buffer(buffer_capacity, huge_pages),
           write_position {0},
           write_base(ring_buffer.data()),
-          buffer_capacity(normalize_capacity(capacity)),
-          position_mask(normalize_capacity(capacity) - 1),
-          writer_cached_write_limit(normalize_capacity(capacity)),
+          view_length_(ring_buffer.view_length()),
+          position_mask(view_length_ - 1),
+          writer_cached_write_limit(buffer_capacity),
           writer_cached_write_position(0),
-          write_limit(normalize_capacity(capacity)),
-          read_commit_threshold(std::max<std::size_t>(1, normalize_capacity(capacity) / 20)),
+          write_limit(buffer_capacity),
+          read_commit_threshold(std::max<std::size_t>(1, buffer_capacity / 20)),
           read_uncommitted(0),
-          reader_pending_write_limit(normalize_capacity(capacity))
+          reader_pending_write_limit(buffer_capacity)
     {
-        if (ring_buffer.data() == nullptr || ring_buffer.capacity() != buffer_capacity)
+        if (ring_buffer.data() == nullptr || !ring_buffer.is_mirrored() ||
+            view_length_ < buffer_capacity ||
+            !ink_log_mapping_detail::is_power_of_two(view_length_))
         {
-            throw std::runtime_error {"SpscRingBuffer: ring buffer mapping unavailable"};
+            throw std::runtime_error {
+                "SpscRingBuffer: mirrored ring buffer mapping is unavailable or invalid"};
         }
     }
 
-    // ===== 生产者接口（仅单线程调用）=====
-
-    // 可写/可读区域统一用 std::span 表示。
-    // 原来是自定义的 Span {begin, end}：与 std::span 布局相同（16 字节），
-    // 换成标准类型后可直接使用 subspan/first/last 等标准操作。
-    // 实测两者 size()/empty() 完全等价（1.57 vs 1.58 ns）。
-    // 访问改用 data()/size()，不再是数据成员 begin/end。
     using Span = std::span<std::byte>;
 
-    // 普通映射回绕时写入的跳尾标记头大小；消费者通过空函数指针识别并跳过整段尾部。
-    static constexpr std::size_t skip_marker_size = sizeof(void (*)());
-
-    // 投机写：用本地缓存的 write_limit 估算可写空间，避免原子 load 的 cache line bounce
-    // 如果估算不足，调用者应回退到 write_span 精确计算
     Span write_span_spec(std::size_t min_size = 0) noexcept
     {
-        // 投机：使用缓存的 write_limit，不触发跨核原子 load
         return prepare_write_span(min_size,
                                   writer_cached_write_limit - writer_cached_write_position);
     }
 
-    // 精确写：从原子变量加载最新的 write_limit，计算准确的可写空间
-    // 比投机写多一次原子 load（跨 cache line），仅在投机写返回空时调用
     Span write_span(std::size_t min_size = 0) noexcept
     {
-        // 从原子变量加载最新读位置，刷新本地缓存
         writer_cached_write_limit = write_limit.load(std::memory_order_acquire);
         return prepare_write_span(min_size,
                                   writer_cached_write_limit - writer_cached_write_position);
     }
 
-    // 发布写入：将 write_position 存入原子变量，消费者通过 acquire 语义可见
     void commit(std::size_t nbytes) noexcept
     {
         writer_cached_write_position += nbytes;
         write_position.store(writer_cached_write_position, std::memory_order_release);
 #ifdef INK_LOG_CACHE_LINE_OPT
-    // 来自 Quill 的缓存行优化：提交后刷出脏行，减少消费者核心的缓存 bounce
-    // 仅在极端高吞吐场景下有价值，默认关闭
-    // 开启方式: 编译时定义 INK_LOG_CACHE_LINE_OPT
     #if defined(__SSE2__)
         {
             constexpr std::size_t cache_line = 64;
@@ -4130,42 +5005,32 @@ public:
 #endif
     }
 
-    // ===== 消费者接口（仅单线程调用）=====
-
-    // 读取已写入但未消费的数据 span
-    // nread 通过 write_limit - capacity 反算（write_limit 存储的是 nread + capacity）
     Span read_span() noexcept
     {
         const std::size_t nread = write_limit.load(std::memory_order_relaxed) - buffer_capacity;
         const std::size_t offset = nread & position_mask;
-        std::byte* b = ring_buffer.data() + offset;
-        std::size_t available = write_position.load(std::memory_order_acquire) - nread;
-        if (!is_mirrored())
-        {
-            // 普通映射只能描述真实可读的连续区间，不能先跨界再截断。
-            const std::size_t until_end = buffer_capacity - offset;
-            if (available > until_end) { available = until_end; }
-        }
-        return {b, available};
+        std::byte* begin = ring_buffer.data() + offset;
+        const std::size_t available = write_position.load(std::memory_order_acquire) - nread;
+        return {begin, available};
     }
 
-    // 缓冲区结束位置。镜像模式下它只是“回绕点”，不是可读区域的终点；
-    // 非镜像模式下才是硬边界。
-    std::byte* buffer_end() const noexcept { return ring_buffer.data() + buffer_capacity; }
+    // 首段视图终点 base+M；跨过该地址的下一条帧由 normalize_position 归一到 base+offset。
+    std::byte* buffer_end() const noexcept { return ring_buffer.data() + view_length_; }
+
+    std::byte* normalize_position(std::byte* pos) const noexcept
+    {
+        if (pos >= buffer_end()) [[unlikely]] { pos -= view_length_; }
+        return pos;
+    }
 
     bool is_mirrored() const noexcept { return ring_buffer.is_mirrored(); }
 
-    // 读取可安全延伸到的位置：镜像模式可越过 buffer_end（镜像区连续），
-    // 非镜像模式必须停在边界。
-    std::byte* read_limit(std::byte* span_end) const noexcept
-    {
-        if (is_mirrored()) { return span_end; }
-        const auto* limit = buffer_end();
-        return span_end < limit ? span_end : const_cast<std::byte*>(limit);
-    }
+    // 逻辑容量 Q；任何时刻可积压字节数不超过 Q。
+    std::size_t capacity() const noexcept { return buffer_capacity; }
 
-    // 发布读取：批量提交（来自 Quill 的优化）
-    // 累积到容量 5% 才执行一次原子 store，大幅减少缓存行 bounce
+    // 真实单视图长度 M（地址掩码/别名间距）；仅测试/诊断使用。
+    std::size_t view_length() const noexcept { return view_length_; }
+
     void consume(std::size_t nbytes) noexcept
     {
         read_uncommitted += nbytes;
@@ -4178,7 +5043,6 @@ public:
         }
     }
 
-    // 强制提交所有未提交的读取（flush/stop 时调用）
     void commit_read() noexcept
     {
         if (read_uncommitted > 0)
@@ -4189,14 +5053,6 @@ public:
         }
     }
 
-    // 队列满时等待空间。
-    //
-    // 为什么不能纯用 std::atomic::wait 阻塞：
-    //   消费端只在「累计消费达到容量 5%」时才 store write_limit 并 notify。
-    //   若生产者恰好在两次提交之间进入 wait，消费者会继续消费但迟迟不 notify，
-    //   生产者的 expected 一直未变，就会永久阻塞（实测会让多线程测试死锁）。
-    //   std::atomic::wait 没有超时版本，所以这里用「先让出、后睡眠」的混合策略：
-    //   前 64 轮 yield，保持与自旋相近的延迟；之后转入 sleep，避免长期占用核心。
     void wait_for_space(std::size_t min_size) noexcept
     {
         writer_cached_write_limit = write_limit.load(std::memory_order_acquire);
@@ -4219,104 +5075,57 @@ public:
         }
     }
 
-    std::size_t capacity() const noexcept { return buffer_capacity; }
-
-    // 已发布的写入绝对位置（release/acquire 同步，供控制面捕获 flush 边界）。
     [[nodiscard]] std::size_t write_position_snapshot() const noexcept
-    { return write_position.load(std::memory_order_acquire); }
+    {
+        return write_position.load(std::memory_order_acquire);
+    }
 
-    // 消费者已提交的读取绝对位置（基于 write_limit = nread + capacity）。
     [[nodiscard]] std::size_t read_position_snapshot() const noexcept
-    { return write_limit.load(std::memory_order_acquire) - buffer_capacity; }
+    {
+        return write_limit.load(std::memory_order_acquire) - buffer_capacity;
+    }
 
 private:
     static std::size_t normalize_capacity(std::size_t capacity)
     {
         if (capacity == 0)
         {
-            throw std::invalid_argument {"SpscRingBuffer capacity must be positive"};
+            throw std::invalid_argument {"SpscRingBuffer: capacity must be positive"};
         }
         constexpr std::size_t max_two_capacity = std::numeric_limits<std::size_t>::max() / 2;
         if (capacity > max_two_capacity)
         {
-            throw std::length_error {"SpscRingBuffer capacity is too large"};
+            throw std::length_error {"SpscRingBuffer: capacity is too large"};
         }
         const auto normalized = std::bit_ceil(capacity);
         if (normalized == 0 || normalized > max_two_capacity)
         {
-            throw std::length_error {"SpscRingBuffer capacity is too large"};
+            throw std::length_error {"SpscRingBuffer: capacity is too large"};
         }
         return normalized;
     }
 
-    // 计算可用写区间。min_size == 0 保留原有行为；正数 min_size 保证返回空或
-    // 连续区间长度至少 min_size。非镜像模式尾部不足时发布跳尾标记并回绕。
     Span prepare_write_span(std::size_t min_size, std::size_t available) noexcept
     {
+        if (min_size > buffer_capacity || available < min_size) [[unlikely]] { return {}; }
         const std::size_t offset = writer_cached_write_position & position_mask;
-        std::byte* b = write_base + offset;
-        if (min_size == 0) { return {b, writable_extent(b, available)}; }
-
-        if (available < min_size) [[unlikely]] { return {}; }
-
-        if (is_mirrored()) { return {b, available}; }
-
-        const std::size_t tail = buffer_capacity - offset;
-        if (tail >= min_size) { return {b, tail < available ? tail : available}; }
-
-        // 尾部放不下完整请求但总空间足够：在尾部写入跳尾标记（尾部不足标记头时
-        // 填零，由消费者按剩余长度不足头大小识别），发布进度后从偏移 0 开始。
-        publish_skip_marker(offset, tail);
-        const std::size_t after_wrap = writer_cached_write_limit - writer_cached_write_position;
-        if (after_wrap < min_size) [[unlikely]] { return {}; }
-        return {write_base, after_wrap};
+        return {write_base + offset, available};
     }
 
-    void publish_skip_marker(std::size_t offset, std::size_t tail) noexcept
-    {
-        std::byte* base = ring_buffer.data();
-        if (tail >= skip_marker_size)
-        {
-            void (*null_fn)() = nullptr;
-            std::memcpy(base + offset, &null_fn, skip_marker_size);
-        }
-        else
-        {
-            std::memset(base + offset, 0, tail);
-        }
-        writer_cached_write_position += tail;
-        write_position.store(writer_cached_write_position, std::memory_order_release);
-    }
-
-    // 可写范围修正：镜像模式下 [write_base, write_base + 2*capacity) 都是合法内存，
-    // 可直接使用 available。非镜像回退模式只有 capacity 大小的映射，
-    // 若写入位置靠近末尾，可写长度必须截断到映射边界，否则会越界。
-    std::size_t writable_extent(std::byte* begin, std::size_t available) const noexcept
-    {
-        if (is_mirrored()) { return available; }
-
-        const auto offset = static_cast<std::size_t>(begin - ring_buffer.data());
-        const std::size_t until_end = buffer_capacity - offset;
-        return available < until_end ? available : until_end;
-    }
-
-    // 缓冲区本体（必须在 write_base 之前声明，因为 write_base 依赖 ring_buffer.data()）
+    // 成员声明顺序与初始化顺序一致：ring_buffer 必须先于 write_base 有效。
+    std::size_t buffer_capacity;
     MirroredMemoryMapping ring_buffer;
 
-    // --- 写者共享（cache line 隔离）---
     alignas(64) std::atomic<std::size_t> write_position {0};
 
-    // --- 写者私有 ---
     std::byte* write_base;
-    std::size_t buffer_capacity;
+    std::size_t view_length_;
     std::size_t position_mask;
     std::size_t writer_cached_write_limit;
     std::size_t writer_cached_write_position = 0;
 
-    // --- 读者共享（cache line 隔离）---
     alignas(64) std::atomic<std::size_t> write_limit;
 
-    // --- 读者私有 ---
     std::size_t read_commit_threshold;
     std::size_t read_uncommitted;
     std::size_t reader_pending_write_limit;
@@ -4584,7 +5393,6 @@ template <typename SinksType = DefaultSinks>
 class AsyncLoggerCore
 {
     using SinksTuple = SinkTuple_t<SinksType>;
-    static_assert(sizeof(DispatchFunction<SinksType>) == SpscRingBuffer::skip_marker_size);
     static constexpr bool kWithEventTime =
         SinkListProducerMetadataTrait<SinksType>::needs_event_time;
     static constexpr bool kWithProducerThread =
@@ -5161,10 +5969,9 @@ private:
             }
             any_data = true;
 
-            // 镜像模式的 span 可跨越 buffer_end（第二段虚拟映射）；每帧结束后
-            // 将记录指针归一化回第一段视图，保证非平凡闭包始终在同一虚拟地址
-            // 创建与析构，不把对象按字节搬到镜像别名地址。非镜像 span 已在
-            // read_span 中限制在真实连续范围。
+            // 所有成功队列都拥有真实双镜像；span 可跨越 buffer_end（第二段
+            // 虚拟映射）。每帧结束后由 ring 归一化回第一段视图，保证非平凡
+            // 闭包在同一虚拟地址构造/析构，且只析构一次。
             constexpr std::size_t dispatch_fn_size = sizeof(DispatchFunction<SinksType>);
             std::size_t remaining = span.size();
             std::byte* pos = span.data();
@@ -5172,7 +5979,7 @@ private:
             {
                 if (remaining < dispatch_fn_size)
                 {
-                    // 非镜像尾部不足一个标记头：属于填充，跳过且不计入日志。
+                    // 防御性检查：损坏帧/空尾部不计入日志；正常镜像协议不存在填充。
                     remaining = 0;
                     break;
                 }
@@ -5180,7 +5987,7 @@ private:
                 std::memcpy(&fptr, pos, dispatch_fn_size);
                 if (fptr == nullptr)
                 {
-                    // 跳尾标记：剩余尾部空间计入读写进度，但不产生日志或刷新语义。
+                    // 防御性检查：正常协议不再发布空分发指针/跳尾标记。
                     remaining = 0;
                     break;
                 }
@@ -5230,7 +6037,7 @@ private:
                         break;
                     }
                     remaining -= advance;
-                    pos = normalize_span_position(ctx->ring_buf, next);
+                    pos = ctx->ring_buf.normalize_position(next);
                 }
                 catch (const std::exception& e)
                 {
@@ -5243,7 +6050,7 @@ private:
                         break;
                     }
                     remaining -= frame_size;
-                    pos = normalize_span_position(ctx->ring_buf, pos + frame_size);
+                    pos = ctx->ring_buf.normalize_position(pos + frame_size);
                     continue;
                 }
                 catch (...)
@@ -5256,7 +6063,7 @@ private:
                         break;
                     }
                     remaining -= frame_size;
-                    pos = normalize_span_position(ctx->ring_buf, pos + frame_size);
+                    pos = ctx->ring_buf.normalize_position(pos + frame_size);
                     continue;
                 }
             }
@@ -5296,17 +6103,6 @@ private:
         }
 
         return any_data;
-    }
-
-    static std::byte* normalize_span_position(SpscRingBuffer& ring, std::byte* pos) noexcept
-    {
-        auto* end = ring.buffer_end();
-        if (pos >= end)
-        {
-            auto* base = end - ring.capacity();
-            pos = base + static_cast<std::size_t>(pos - end);
-        }
-        return pos;
     }
 
     // 票据使用单调 64 位序号；半区间有符号差保证 64 位回绕仍可正确比较先后。
@@ -5503,7 +6299,7 @@ private:
                                 break;
                             }
                             remaining -= advance;
-                            pos = normalize_span_position(ctx->ring_buf, next);
+                            pos = ctx->ring_buf.normalize_position(next);
                         }
                         catch (const std::exception& e)
                         {
@@ -5516,7 +6312,7 @@ private:
                                 break;
                             }
                             remaining -= frame_size;
-                            pos = normalize_span_position(ctx->ring_buf, pos + frame_size);
+                            pos = ctx->ring_buf.normalize_position(pos + frame_size);
                             continue;
                         }
                         catch (...)
@@ -5530,7 +6326,7 @@ private:
                                 break;
                             }
                             remaining -= frame_size;
-                            pos = normalize_span_position(ctx->ring_buf, pos + frame_size);
+                            pos = ctx->ring_buf.normalize_position(pos + frame_size);
                             continue;
                         }
                     }

@@ -74,6 +74,17 @@ sha256sum "${PROJECT_ROOT}/log.hpp" | tee "${LOG_DIR}/log_sha256.txt"
 stat -c%s "${PROJECT_ROOT}/log.hpp" > "${LOG_DIR}/log_size.txt" 2>/dev/null || wc -c < "${PROJECT_ROOT}/log.hpp" > "${LOG_DIR}/log_size.txt"
 cat "${LOG_DIR}/log_sha256.txt" "${LOG_DIR}/log_size.txt"
 
+# ── 1.05 独立原生 SPSC 映射探针（不依赖 chrono tzdb/std::format/Catch2）──
+log "running native SPSC mapping probe before Catch2/capability/configure"
+if ! CXX="${CXX_BIN}" PYTHON="${PYTHON_BIN}" \
+    INK_LOG_MAPPING_PROBE_CXX_FLAGS="${INK_LOG_CI_CXX_FLAGS:-}" \
+    INK_LOG_MAPPING_PROBE_BUILD_ROOT="${BUILD_ROOT}/mapping-probe" \
+    "${PROJECT_ROOT}/scripts/mapping_probe.sh" > "${LOG_DIR}/mapping_probe.log" 2>&1; then
+    cat "${LOG_DIR}/mapping_probe.log" >&2 || true
+    fail "native SPSC mapping probe failed before Catch2/capability/configure"
+fi
+cat "${LOG_DIR}/mapping_probe.log"
+
 # ── 1.1 固定版本 Catch2 v3 准备（仅测试 ON 使用；库-only/消费者不触发）──
 log "preparing pinned Catch2 v${CATCH2_VERSION} for test builds"
 if ! PYTHON="${PYTHON_BIN}" "${PROJECT_ROOT}/scripts/prepare_catch2.sh" "${CATCH2_SOURCE}" \
@@ -112,6 +123,7 @@ HOOK_NAMES=(
     after_flush_ticket
     after_idle_poll
     before_idle_wake_load
+    ink_log_mapping_test_hook
 )
 : > "${LOG_DIR}/hook_check.txt"
 for symbol in "${HOOK_NAMES[@]}"; do
@@ -340,6 +352,7 @@ KEY_TESTS=(
     40_step09_audit_test
     42_step11_runtime_optimizations_test
     43_d1_tls_mru_test
+    44_mapping_failure_test
     39_raw_only_skip_universal_disabled_test
     42_step11_universal_bridge_disabled_test
     43_d1_tls_mru_disabled_test
@@ -350,7 +363,7 @@ for round in $(seq 1 50); do
             || fail "key test ${t} failed in round ${round}; inspect ${LOG_DIR}/${t}_last.log"
     done
 done
-echo "50 rounds passed: 39 enabled/disabled + 40 + 42 + 43 + rollback variants (A2/D1 disabled)" \
+echo "50 rounds passed: 39 enabled/disabled + 40 + 42 + 43 + 44 mapping failure + rollback variants (A2/D1 disabled)" \
     | tee "${LOG_DIR}/loops_50.log"
 for round in $(seq 1 100); do
     "${REL_DIR}/test/17_pipeline_test" > "${LOG_DIR}/test17_last.log" 2>&1

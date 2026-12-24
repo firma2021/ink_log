@@ -386,9 +386,26 @@ int main()
         log.stop();
     }
 
-    // 11) SPSC mapping smoke (mirrored or documented fallback).
+    // 11) SPSC mapping smoke: every successful queue must be a real dual-view mirror.
     {
         SpscRingBuffer ring {4096};
+        const bool mirrored = ring.is_mirrored();
+        PROBE_CHECK(mirrored, "SPSC mirrored mapping required");
+        if (mirrored)
+        {
+            const auto view_length = ring.view_length();
+            PROBE_CHECK(view_length >= ring.capacity(), "SPSC view length >= logical capacity");
+            PROBE_CHECK((view_length & (view_length - 1)) == 0, "SPSC view length power of two");
+            auto* base = ring.buffer_end() - view_length;
+            base[0] = std::byte {0x5A};
+            base[view_length - 1] = std::byte {0xA5};
+            PROBE_CHECK(base[view_length] == std::byte {0x5A} &&
+                            base[2 * view_length - 1] == std::byte {0xA5},
+                        "SPSC first-view writes visible via mirror view");
+            base[view_length + 7] = std::byte {0x3C};
+            PROBE_CHECK(base[7] == std::byte {0x3C},
+                        "SPSC mirror-view writes visible via first view");
+        }
         auto span = ring.write_span(128);
         PROBE_CHECK(span.size() >= 128, "SPSC write span");
         if (span.size() >= 128)
@@ -401,7 +418,9 @@ int main()
             ring.consume(128);
             ring.commit_read();
         }
-        std::printf("PROBE_INFO mapping_mirrored=%d\n", ring.is_mirrored() ? 1 : 0);
+        std::printf("PROBE_INFO mapping_mirrored=%d mapping_view_length=%zu\n",
+                    mirrored ? 1 : 0,
+                    ring.view_length());
     }
 
     // 12) legacy JsonSink byte fields already checked; FileSink direct write:
