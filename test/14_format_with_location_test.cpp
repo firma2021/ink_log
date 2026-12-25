@@ -155,11 +155,18 @@ TEST_CASE("thread_id contains only digits on Linux", "[process_thread_id]")
 {
     auto tid = thread_id();
     REQUIRE_FALSE(tid.empty());
+#ifdef __linux__
     for (char c : tid)
     {
         REQUIRE(c >= '0');
         REQUIRE(c <= '9');
     }
+#else
+    // 非 Linux 路径使用 std::thread::id 的流输出表示（实现定义，macOS
+    // libc++ 为十六进制形式并可能带 "0x" 前缀），只要求非空且与自身一致；
+    // 上面两个通用用例已覆盖稳定性。Linux 的 gettid() 纯数字断言保持。
+    REQUIRE(tid.find_first_of("\n\r\t ") == std::string_view::npos);
+#endif
 }
 
 // ==========================================

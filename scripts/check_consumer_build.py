@@ -165,8 +165,9 @@ def main() -> int:
     lower_cmd = cmd_can.lower()
     for token in ("-std=c++23",
                   "-std=gnu++23",
-                  "-std=c++latest",
-                  "-std=c++23preview",
+                  "-std:c++23",
+                  "-std:c++latest",
+                  "-std:c++23preview",
                   "/std:c++latest",
                   "/std:c++23",
                   "/std:c++23preview"):
