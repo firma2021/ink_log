@@ -2,6 +2,8 @@
 
 状态：本地 Linux x86_64（GCC 16.2.1/libstdc++、Clang 23.1.7/libstdc++）完成实现、全量测试、独立映射探针与故障注入验证并通过；并已在经用户授权的 GitHub Actions 上实际运行（run `51493027176`，代码提交 `00cf824`；初轮 run `51489768978` 暴露 macOS Bash 3.2 空数组和 Windows 测试可移植性问题，修复后重跑）。真实 runner 结果：**Ubuntu GCC / Clang / GCC sanitizers 全部通过**；**Windows MSVC 通过**（映射探针、Release/Debug 45/45、示例 13–22、安装/消费者、库-only 与 44 映射失败测试均通过，原 31 个失败已转为通过）；**macOS AppleClang arm64 原生映射探针通过**（page_size=16384；alias/cross-tail 通过），但 AppleClang 21.0.0 缺 C++23 chrono tzdb `current_zone`（capability code=22），整库矩阵未执行/未验证（工具链能力不足，不是映射或项目编译错误）；**Clang+libc++ 原生映射探针通过**，capability 仍 code=22，整库正式构建跳过（NOT VERIFIED）。ARM 其他架构及其他非 Linux/macOS Unix 仍未实测。版本仍为 `0.2.0`，未发布。
 
+> 后续更新：Step16B 已补齐 POSIX 时间后端、libc++ 兼容与相关修复；最终真实 CI run `51709506062`（提交 `3bcbaa1`）六 job 全绿并打通 macOS arm64 与 Linux Clang+libc++ 整库 46/46。本文保留 Step16A 当时的事实基线，最新结果见 `docs/STEP16B-PLATFORM-RC-RESULT.md`。
+
 ## 1. 修改文件
 
 ### 1.1 生产代码
