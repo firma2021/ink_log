@@ -73,6 +73,39 @@ struct ThreadLocalEntry
 // 轮询所有本 Core 管理的 ThreadContext 的 SPSC 队列
 // ==========================================
 
+// std::atomic<std::shared_ptr<T>> 是 C++20 标准接口，但 libc++ 尚未实现
+// （Apple libc++ 与 Ubuntu libc++ 21 都会落入主模板的 trivially_copyable
+// static_assert）。存在该特性宏时保持原生 std::atomic 无锁路径；缺失时用
+// 互斥量保护 shared_ptr，保持相同的配置期发布/读取语义。error_handler 只在
+// 设置阶段与每批/控制路径读取快照，不处于每消息热路径。
+#if defined(__cpp_lib_atomic_shared_ptr) && __cpp_lib_atomic_shared_ptr >= 201711L
+template <typename T>
+using AtomicSharedPtr = std::atomic<std::shared_ptr<T>>;
+#else
+template <typename T>
+class AtomicSharedPtr
+{
+public:
+    [[nodiscard]] std::shared_ptr<T> load(
+        std::memory_order = std::memory_order_seq_cst) const
+    {
+        std::lock_guard lock(mutex_);
+        return value_;
+    }
+
+    void store(std::shared_ptr<T> value,
+               std::memory_order = std::memory_order_seq_cst)
+    {
+        std::lock_guard lock(mutex_);
+        value_ = std::move(value);
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::shared_ptr<T> value_;
+};
+#endif
+
 template <typename SinksType = DefaultSinks>
 class AsyncLoggerCore
 {
@@ -1034,7 +1067,7 @@ private:
     SinksTuple sink_tuple;
     std::uint64_t core_id_;
     // 原子替换，读写双方都不会看到半构造的 std::function
-    std::atomic<std::shared_ptr<const ErrorHandler>> error_handler;
+    AtomicSharedPtr<const ErrorHandler> error_handler;
     std::thread backend_thread;
     std::atomic<bool> running {false};
     std::atomic<bool> manual_pump_ {false};

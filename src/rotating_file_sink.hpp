@@ -64,8 +64,10 @@ inline bool has_now_override() noexcept
 
 inline std::chrono::system_clock::time_point now_override_value() noexcept
 {
+    const auto ns =
+        std::chrono::nanoseconds {now_override_ns.load(std::memory_order_relaxed)};
     return std::chrono::system_clock::time_point {
-        std::chrono::nanoseconds {now_override_ns.load(std::memory_order_relaxed)}};
+        std::chrono::duration_cast<std::chrono::system_clock::duration>(ns)};
 }
 } // namespace ink_log_rotating_test_hook
 #endif

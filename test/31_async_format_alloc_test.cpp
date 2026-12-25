@@ -102,7 +102,26 @@ TEST_CASE("Async bounded format path has no heap allocation after warmup",
                 LOG_INFO(logger, "{}", std::string_view {payload});
                 logger.flush();
             });
+#if defined(_LIBCPP_VERSION)
+        // libc++ 的 std::vformat_to 对任意非连续输出迭代器（包括本项目
+        // BoundedCharOutput）在输出超过内部 256B 小缓冲时会创建一个临时缓冲；
+        // 这是 libc++ 标准库自身的分配。直接执行同一次 vformat_to 作为基线，
+        // 断言 ink_log 的异步路径不产生任何超出标准库基线的额外分配。
+        const auto baseline_allocs = count_allocations(
+            [&]
+            {
+                char baseline_buf[FormattedMsg::BUFFER_SIZE];
+                ink_log_detail::BoundedCharOutput baseline_out {baseline_buf,
+                                                                sizeof(baseline_buf)};
+                std::string_view baseline_sv {payload};
+                (void)std::vformat_to(baseline_out,
+                                      "{}",
+                                      std::make_format_args(baseline_sv));
+            });
+        REQUIRE(allocs == baseline_allocs);
+#else
         REQUIRE(allocs == 0);
+#endif
         REQUIRE(logger.poll() == false);
     }
 }

@@ -5,7 +5,7 @@
   "/home/firma/Documents/my_cpp_projects/ink_log/src",
   "/home/firma/Documents/my_cpp_projects/ink_log"
  ],
- "output_mtime_ns": 1798107741786049202,
+ "output_mtime_ns": 1798163555766939059,
  "files": [
   {
    "path": "/home/firma/Documents/my_cpp_projects/ink_log/src/log.hpp",
@@ -79,8 +79,8 @@
   },
   {
    "path": "/home/firma/Documents/my_cpp_projects/ink_log/src/rotating_file_sink.hpp",
-   "mtime_ns": 1798107623865677799,
-   "size": 12697
+   "mtime_ns": 1798163542089016507,
+   "size": 12794
   },
   {
    "path": "/home/firma/Documents/my_cpp_projects/ink_log/src/json_sink.hpp",
@@ -114,8 +114,8 @@
   },
   {
    "path": "/home/firma/Documents/my_cpp_projects/ink_log/src/async_core.hpp",
-   "mtime_ns": 1798049108867657251,
-   "size": 43424
+   "mtime_ns": 1798163555704200579,
+   "size": 44528
   },
   {
    "path": "/home/firma/Documents/my_cpp_projects/ink_log/src/trampoline.hpp",
