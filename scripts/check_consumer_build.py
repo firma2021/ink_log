@@ -163,7 +163,13 @@ def main() -> int:
 
     std_ok = False
     lower_cmd = cmd_can.lower()
-    for token in ("-std=c++23", "-std=gnu++23", "/std:c++latest", "/std:c++23", "/std:c++23preview"):
+    for token in ("-std=c++23",
+                  "-std=gnu++23",
+                  "-std=c++latest",
+                  "-std=c++23preview",
+                  "/std:c++latest",
+                  "/std:c++23",
+                  "/std:c++23preview"):
         if token in lower_cmd:
             std_ok = True
             break
